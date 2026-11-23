@@ -237,6 +237,46 @@ async function preparePageForScreenshot(page) {
   try { await page.waitForTimeout(250); } catch (e) {}
 }
 
+// Chromium's full-page capture only renders position:fixed elements inside the
+// first viewport, so a fixed left menu disappears from the rest of the image.
+// Temporarily stretch such a menu to the full document height for the shot,
+// then restore the original styles so analysis still sees the real page.
+async function stretchFixedSidebar(page) {
+  try {
+    await page.evaluate(() => {
+      const saved = [];
+      const docHeight = Math.max(document.documentElement.scrollHeight, window.innerHeight);
+      document.querySelectorAll('body *').forEach(el => {
+        const cs = getComputedStyle(el);
+        if (cs.position !== 'fixed') return;
+        const r = el.getBoundingClientRect();
+        // Only a left-edge vertical navigation panel: not modals, toasts or
+        // floating buttons.
+        if (r.left > 2 || r.top > 2 || r.width < 100 || r.height < 100) return;
+        saved.push({ el, position: el.style.position, height: el.style.height, bottom: el.style.bottom });
+        el.style.position = 'absolute';
+        el.style.height = docHeight + 'px';
+        el.style.bottom = 'auto';
+      });
+      window.__uiAgentFixedRestore = saved;
+    });
+  } catch (e) {}
+}
+
+async function restoreFixedSidebar(page) {
+  try {
+    await page.evaluate(() => {
+      const saved = window.__uiAgentFixedRestore || [];
+      saved.forEach(s => {
+        s.el.style.position = s.position;
+        s.el.style.height = s.height;
+        s.el.style.bottom = s.bottom;
+      });
+      window.__uiAgentFixedRestore = null;
+    });
+  } catch (e) {}
+}
+
 // Takes a full-page screenshot without ever breaking the scan: retries once
 // after a navigation, then falls back to a viewport screenshot.
 async function captureFullPage(page) {
@@ -244,9 +284,15 @@ async function captureFullPage(page) {
     try {
       if (page.isClosed()) return null;
       await preparePageForScreenshot(page);
-      return await page.screenshot({ type: 'png', fullPage: true });
+      await stretchFixedSidebar(page);
+      try {
+        return await page.screenshot({ type: 'png', fullPage: true });
+      } finally {
+        await restoreFixedSidebar(page);
+      }
     } catch (e) {
       console.log(`  [WARN] Full-page screenshot attempt ${attempt} failed: ${e.message}`);
+      await restoreFixedSidebar(page);
       try { await page.waitForNetworkIdle({ idleTime: 700, timeout: 7000 }); } catch (_) {}
       try { await page.waitForTimeout(1200); } catch (_) {}
     }
