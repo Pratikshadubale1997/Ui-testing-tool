@@ -364,6 +364,10 @@
     .issue-item.clickable { cursor: pointer; transition: background 0.15s, box-shadow 0.15s, border-color 0.15s; }
     .issue-item.clickable:hover { background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,0.10); }
     .issue-item.clickable:focus-visible { outline: 2px solid var(--primary); }
+    .issue-item.clickable.selected, .issue-item.clickable.selected:hover { background: #fff; box-shadow: 0 0 0 2px rgba(127,184,0,0.55), 0 2px 12px rgba(0,0,0,0.10); }
+    .issue-explanation.clickable { transition: background 0.15s, box-shadow 0.15s; }
+    .issue-explanation.clickable:hover { background: #fff; }
+    .issue-explanation.selected { background: #F4FBE4; box-shadow: inset 0 0 0 1px var(--primary); }
 
     /* Empty */
     .empty-state { text-align: center; padding: 40px 20px; color: var(--text-secondary); }
@@ -3356,12 +3360,18 @@
 
     function appendFlowTestLog(evt) {
       if (!flowPvLog) return;
+      let host = flowPvLog.querySelector('.file-log');
+      if (!host) {
+        host = document.createElement('div');
+        host.className = 'file-log';
+        flowPvLog.appendChild(host);
+      }
       const line = document.createElement('div');
       line.className = 'log-line log-' + ((evt && evt.kind) || 'info');
       line.innerHTML = '<span class="log-time">' + flowTime() + '</span>' +
         '<span class="log-tag">' + escapeHtml((evt && evt.tag) || ((evt && evt.kind) || 'info').toUpperCase()) + '</span>' +
         '<span class="log-msg">' + escapeHtml(evt && evt.message ? evt.message : '') + '</span>';
-      flowPvLog.appendChild(line);
+      host.appendChild(line);
       flowPvLog.scrollTop = flowPvLog.scrollHeight;
     }
 
@@ -3437,6 +3447,7 @@
       flowStatus.textContent = 'Loading ' + url + '...';
       flowStatus.style.color = 'var(--text-secondary)';
       flowState.data = null;
+      flowState.selectedStep = -1;
       if (flowPvLog) {
         flowLogBar.textContent = 'Running...';
         flowPvLog.innerHTML = '<div class="file-log"><div class="log-line log-run"><span class="log-time">' + flowTime() + '</span><span class="log-tag">START</span><span class="log-msg">Running flow for ' + escapeHtml(url) + '</span></div></div>';
@@ -3505,7 +3516,7 @@
         const color = step.status === 'pass' ? 'var(--success)' : (step.status === 'fail' ? 'var(--danger)' : 'var(--warning)');
         const badge = step.status === 'pass' ? 'Pass' : (step.status === 'fail' ? 'Fail' : 'Warn');
         const sel = step.selector ? '<span>' + escapeHtml(step.selector) + '</span>' : '';
-        html += '<div class="issue-item severity-' + (step.status === 'fail' ? 'high' : (step.status === 'warn' ? 'medium' : 'low')) + ' clickable' + (flowState.selectedStep === i ? ' selected' : '') + '" onclick="selectFlowStep(' + i + ', event)">' +
+        html += '<div class="issue-item severity-' + (step.status === 'fail' ? 'high' : (step.status === 'warn' ? 'medium' : 'low')) + ' clickable' + (flowState.selectedStep === i ? ' selected' : '') + '" data-step="' + i + '" onclick="selectFlowStep(' + i + ', event)">' +
           '<div class="issue-header"><span class="issue-title">' + escapeHtml(step.name) + '</span>' +
           '<span class="issue-severity" style="background:rgba(0,0,0,0.06);color:' + color + ';">' + badge + '</span></div>' +
           '<div class="issue-desc">' + escapeHtml(step.detail || '') + '</div>' +
@@ -3518,18 +3529,23 @@
     }
 
     function selectFlowStep(index, event) {
+      if (event) event.stopPropagation();
       if (event && event.target.closest('button')) return;
       if (!flowState.data) return;
-      document.querySelectorAll('#flowDashboard .issue-item').forEach(el => el.classList.remove('selected'));
-      if (event && event.currentTarget) event.currentTarget.classList.add('selected');
-      const step = (flowState.data.steps || [])[index];
+      const steps = flowState.data.steps || [];
+      const step = steps[index];
       if (!step) return;
+      flowState.selectedStep = index;
+      document.querySelectorAll('#flowDashboard .issue-item').forEach(el => {
+        el.classList.toggle('selected', Number(el.getAttribute('data-step')) === index);
+      });
       const kind = step.status === 'pass' ? 'pass' : (step.status === 'fail' ? 'fail' : 'warn');
       appendFlowTestLog({
         kind: kind,
         tag: 'STEP ' + (index + 1),
         message: step.name + (step.selector ? ' [' + step.selector + ']' : '') + ' — ' + (step.detail || '') + (step.suggestion ? ' | ' + step.suggestion : '')
       });
+      flowLogBar.textContent = 'Step ' + (index + 1) + ' of ' + steps.length;
     }
 
     // ALL FLOWS
@@ -3543,12 +3559,18 @@
 
     function appendFlowLog(evt) {
       if (!afLogWrap) return;
+      let host = afLogWrap.querySelector('.file-log');
+      if (!host) {
+        host = document.createElement('div');
+        host.className = 'file-log';
+        afLogWrap.appendChild(host);
+      }
       const line = document.createElement('div');
       line.className = 'log-line log-' + ((evt && evt.kind) || 'info');
       line.innerHTML = '<span class="log-time">' + flowTime() + '</span>' +
         '<span class="log-tag">' + escapeHtml((evt && evt.tag) || ((evt && evt.kind) || 'info').toUpperCase()) + '</span>' +
         '<span class="log-msg">' + escapeHtml(evt && evt.message ? evt.message : '') + '</span>';
-      afLogWrap.appendChild(line);
+      host.appendChild(line);
       afLogWrap.scrollTop = afLogWrap.scrollHeight;
     }
 
@@ -3570,6 +3592,8 @@
       afStatus.textContent = 'Signing in and crawling ' + url + '...';
       afStatus.style.color = 'var(--text-secondary)';
       allFlowsState.data = null;
+      allFlowsState.selected = -1;
+      allFlowsState.step = -1;
       afLogBar.textContent = 'Running...';
       afLogWrap.innerHTML = '';
       appendFlowLog({ kind: 'run', tag: 'START', message: 'Running all flows for ' + url });
@@ -3678,14 +3702,14 @@
         const overall = j.steps.some(s => s.status === 'fail') ? 'fail' : (j.steps.every(s => s.status === 'pass') ? 'pass' : 'warn');
         const color = overall === 'pass' ? 'var(--success)' : (overall === 'fail' ? 'var(--danger)' : 'var(--warning)');
         const badge = overall.toUpperCase();
-        html += '<div class="issue-item severity-' + (overall === 'fail' ? 'high' : (overall === 'warn' ? 'medium' : 'low')) + ' clickable' + (allFlowsState.selected === idx ? ' selected' : '') + '" onclick="selectJourney(' + idx + ', event, -1)">' +
+        html += '<div class="issue-item severity-' + (overall === 'fail' ? 'high' : (overall === 'warn' ? 'medium' : 'low')) + ' clickable' + (allFlowsState.selected === idx ? ' selected' : '') + '" data-journey="' + idx + '" onclick="selectJourney(' + idx + ', event, -1)">' +
           '<div class="issue-header"><span class="issue-title">' + escapeHtml(j.name) + '</span>' +
           '<span class="issue-severity" style="background:rgba(0,0,0,0.06);color:' + color + ';">' + badge + '</span></div>' +
           '<div class="issue-desc" style="margin-bottom:6px;">' + escapeHtml(j.url || '') + '</div>' +
           '<div class="issue-explanation"><strong>What we checked:</strong> ' + escapeHtml(journeyWhatChecked(j.name)) + '</div>';
         j.steps.forEach((s, si) => {
           const sc = s.status === 'pass' ? 'var(--success)' : (s.status === 'fail' ? 'var(--danger)' : 'var(--warning)');
-          html += '<div class="issue-explanation clickable' + (allFlowsState.selected === idx && allFlowsState.step === si ? ' selected' : '') + '" style="border-left:3px solid ' + sc + ';cursor:pointer;" onclick="selectJourney(' + idx + ', event, ' + si + ')">' +
+          html += '<div class="issue-explanation clickable' + (allFlowsState.selected === idx && allFlowsState.step === si ? ' selected' : '') + '" data-journey="' + idx + '" data-step="' + si + '" style="border-left:3px solid ' + sc + ';cursor:pointer;" onclick="selectJourney(' + idx + ', event, ' + si + ')">' +
             '<strong>' + escapeHtml(s.name) + ' (' + escapeHtml(s.status) + ')</strong> — ' + escapeHtml(s.detail || '') + '</div>';
         });
         html += '</div>';
@@ -3695,12 +3719,37 @@
     }
 
     function selectJourney(index, event, stepIndex) {
+      if (event) event.stopPropagation();
       if (event && event.target.closest('button')) return;
       if (!allFlowsState.data) return;
-      document.querySelectorAll('#allFlowsDashboard .selected').forEach(el => el.classList.remove('selected'));
-      if (event && event.currentTarget) event.currentTarget.classList.add('selected');
+      const journeys = allFlowsState.data.journeys || [];
+      const journey = journeys[index];
+      if (!journey) return;
       allFlowsState.selected = index;
       allFlowsState.step = stepIndex;
+      document.querySelectorAll('#allFlowsDashboard .issue-item').forEach(el => {
+        el.classList.toggle('selected', Number(el.getAttribute('data-journey')) === index);
+      });
+      document.querySelectorAll('#allFlowsDashboard .issue-explanation[data-journey]').forEach(el => {
+        el.classList.toggle('selected',
+          Number(el.getAttribute('data-journey')) === index && Number(el.getAttribute('data-step')) === stepIndex);
+      });
+      const step = stepIndex >= 0 ? (journey.steps || [])[stepIndex] : null;
+      if (step) {
+        const kind = step.status === 'pass' ? 'pass' : (step.status === 'fail' ? 'fail' : 'warn');
+        appendFlowLog({
+          kind: kind,
+          tag: 'STEP ' + (stepIndex + 1),
+          message: journey.name + ' — ' + step.name + ': ' + (step.detail || step.status)
+        });
+      } else {
+        appendFlowLog({
+          kind: 'info',
+          tag: 'JOURNEY',
+          message: journey.name + ' — ' + (journey.url || '') + ' — ' + (journey.steps || []).length + ' step(s)'
+        });
+      }
+      afLogBar.textContent = 'Journey ' + (index + 1) + ' of ' + journeys.length + (step ? ' · Step ' + (stepIndex + 1) : '');
     }
 
     $('analyzeBtn').addEventListener('click', runAnalysis);
