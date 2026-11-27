@@ -245,31 +245,53 @@ async function stretchFixedSidebar(page) {
   try {
     await page.evaluate(() => {
       const saved = [];
-      const docHeight = Math.max(document.documentElement.scrollHeight, window.innerHeight);
+      const candidates = [];
+      const initialHeight = Math.max(document.documentElement.scrollHeight, window.innerHeight);
       document.querySelectorAll('body *').forEach(el => {
         const cs = getComputedStyle(el);
         if (!['fixed', 'sticky', 'absolute'].includes(cs.position)) return;
         const r = el.getBoundingClientRect();
-        // Only a left-edge vertical navigation panel: not modals, toasts or
-        // floating buttons.
-        if (r.left > 2 || r.top > 4 || r.width < 100 || r.height < 100) return;
-        if (r.height >= docHeight - 10) return;
-        const navLike = /side|nav|menu|drawer|aside|sidebar/i.test(
-          (el.id || '') + ' ' + (el.className || '').toString() + ' ' + (el.getAttribute('role') || '') + ' ' + el.tagName
-        );
-        if (!navLike) return;
+        // Left-edge vertical panel. Geometry alone is used here because apps
+        // use many class naming conventions for their menu (sider, panel...).
+        if (r.left > 8 || r.top > 8 || r.width < 100 || r.height < 100) return;
+        if (r.height >= initialHeight - 10) return;
+        candidates.push(el);
+      });
+
+      candidates.forEach(el => {
+        // Some menus scroll their item list inside a fixed-height box. Expand
+        // that list too, otherwise the lower menu items stay hidden.
+        const inner = [];
+        el.querySelectorAll('*').forEach(child => {
+          const ccs = getComputedStyle(child);
+          if (!/(auto|scroll)/.test(ccs.overflowY)) return;
+          if (child.scrollHeight <= child.clientHeight + 20) return;
+          inner.push({
+            el: child,
+            height: child.style.height,
+            maxHeight: child.style.maxHeight,
+            overflowY: child.style.overflowY
+          });
+          child.style.height = child.scrollHeight + 'px';
+          child.style.maxHeight = 'none';
+          child.style.overflowY = 'visible';
+        });
+        const cs = getComputedStyle(el);
         saved.push({
           el,
           position: el.style.position, top: el.style.top, height: el.style.height,
-          bottom: el.style.bottom, maxHeight: el.style.maxHeight, zIndex: el.style.zIndex
+          bottom: el.style.bottom, maxHeight: el.style.maxHeight, zIndex: el.style.zIndex,
+          inner
         });
         el.style.position = 'absolute';
         el.style.top = '0px';
-        el.style.height = docHeight + 'px';
         el.style.bottom = 'auto';
         el.style.maxHeight = 'none';
         el.style.zIndex = Math.max(parseInt(cs.zIndex, 10) || 0, 1000);
       });
+
+      const docHeight = Math.max(document.documentElement.scrollHeight, window.innerHeight, initialHeight);
+      saved.forEach(s => { s.el.style.height = docHeight + 'px'; });
       window.__uiAgentFixedRestore = saved;
     });
   } catch (e) {}
@@ -280,6 +302,11 @@ async function restoreFixedSidebar(page) {
     await page.evaluate(() => {
       const saved = window.__uiAgentFixedRestore || [];
       saved.forEach(s => {
+        (s.inner || []).forEach(i => {
+          i.el.style.height = i.height;
+          i.el.style.maxHeight = i.maxHeight;
+          i.el.style.overflowY = i.overflowY;
+        });
         s.el.style.position = s.position;
         s.el.style.top = s.top;
         s.el.style.height = s.height;
