@@ -237,10 +237,10 @@ async function preparePageForScreenshot(page) {
   try { await page.waitForTimeout(250); } catch (e) {}
 }
 
-// Chromium's full-page capture only renders position:fixed elements inside the
-// first viewport, so a fixed left menu disappears from the rest of the image.
-// Temporarily stretch such a menu to the full document height for the shot,
-// then restore the original styles so analysis still sees the real page.
+// Chromium's full-page capture only renders position:fixed/sticky elements in
+// the first viewport, and some apps give their left menu a shorter fixed height.
+// Temporarily stretch any left-edge vertical menu to the full document height
+// for the shot, then restore the original styles so analysis sees the real page.
 async function stretchFixedSidebar(page) {
   try {
     await page.evaluate(() => {
@@ -248,15 +248,27 @@ async function stretchFixedSidebar(page) {
       const docHeight = Math.max(document.documentElement.scrollHeight, window.innerHeight);
       document.querySelectorAll('body *').forEach(el => {
         const cs = getComputedStyle(el);
-        if (cs.position !== 'fixed') return;
+        if (!['fixed', 'sticky', 'absolute'].includes(cs.position)) return;
         const r = el.getBoundingClientRect();
         // Only a left-edge vertical navigation panel: not modals, toasts or
         // floating buttons.
-        if (r.left > 2 || r.top > 2 || r.width < 100 || r.height < 100) return;
-        saved.push({ el, position: el.style.position, height: el.style.height, bottom: el.style.bottom });
+        if (r.left > 2 || r.top > 4 || r.width < 100 || r.height < 100) return;
+        if (r.height >= docHeight - 10) return;
+        const navLike = /side|nav|menu|drawer|aside|sidebar/i.test(
+          (el.id || '') + ' ' + (el.className || '').toString() + ' ' + (el.getAttribute('role') || '') + ' ' + el.tagName
+        );
+        if (!navLike) return;
+        saved.push({
+          el,
+          position: el.style.position, top: el.style.top, height: el.style.height,
+          bottom: el.style.bottom, maxHeight: el.style.maxHeight, zIndex: el.style.zIndex
+        });
         el.style.position = 'absolute';
+        el.style.top = '0px';
         el.style.height = docHeight + 'px';
         el.style.bottom = 'auto';
+        el.style.maxHeight = 'none';
+        el.style.zIndex = Math.max(parseInt(cs.zIndex, 10) || 0, 1000);
       });
       window.__uiAgentFixedRestore = saved;
     });
@@ -269,8 +281,11 @@ async function restoreFixedSidebar(page) {
       const saved = window.__uiAgentFixedRestore || [];
       saved.forEach(s => {
         s.el.style.position = s.position;
+        s.el.style.top = s.top;
         s.el.style.height = s.height;
         s.el.style.bottom = s.bottom;
+        s.el.style.maxHeight = s.maxHeight;
+        s.el.style.zIndex = s.zIndex;
       });
       window.__uiAgentFixedRestore = null;
     });

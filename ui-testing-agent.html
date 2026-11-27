@@ -149,6 +149,9 @@
     #scanAllView .content { height: calc(100vh - 200px); min-height: 420px; }
     #scanAllView #scanAllResults { overflow-y: auto; }
     #scanAllView #scanAllScreenshotPanel { overflow: hidden; }
+    /* Give the image a definite box so max-height:100% always fits the whole
+       screenshot instead of clipping the lower half in some browsers. */
+    #scanAllView #scanAllPreviewWrap { min-height: 0; height: 100%; }
 
     /* Dashboard Panel */
     .panel {
@@ -288,6 +291,7 @@
     .preview-toolbar button:hover { opacity: 0.85; }
     .preview-frame-wrap {
       flex: 1;
+      min-height: 0;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -2986,6 +2990,7 @@
     // Keeps the page list visible and shows the selected page's screenshot +
     // issues underneath it, so another page can be picked at any time.
     function selectScanAllPage(pageIdx) {
+      closeSubMenu();
       scanAllState._activePageIdx = pageIdx;
       scanAllState.selected = null;
       renderScanAllPageDetail();
@@ -3040,9 +3045,10 @@
         pvImg.classList.add('show');
         $('scanAllPvSpinner').classList.remove('show');
       } else {
+        pvImg.removeAttribute('src');
         pvImg.classList.remove('show');
       }
-      ssTitle.textContent = label;
+      ssTitle.textContent = page.screenshot ? label : label + ' — screenshot not available';
     }
 
     // Opens a scanned page's full result (screenshot + issues) in the single-scan
