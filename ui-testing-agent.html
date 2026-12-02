@@ -215,6 +215,7 @@
     .severity-high .issue-severity { background: var(--danger-bg); color: var(--danger); }
     .severity-medium .issue-severity { background: var(--warning-bg); color: var(--warning); }
     .severity-low .issue-severity { background: var(--success-bg); color: var(--success); }
+    .issue-where { font-size: 11px; color: var(--text-secondary); font-weight: 600; margin-top: 4px; line-height: 1.35; }
     .issue-desc { font-size: 12px; color: var(--text-secondary); margin-top: 4px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     .issue-explanation { font-size: 12px; color: var(--text); margin-top: 6px; padding: 8px 10px; background: var(--surface); border-radius: 6px; line-height: 1.5; }
     .issue-suggestion { font-size: 12px; color: var(--success); margin-top: 4px; padding: 6px 10px; display: flex; align-items: flex-start; gap: 6px; }
@@ -1231,14 +1232,15 @@
           const isFixed = state.fixedIssues.has(issue.id);
           const isWarned = state.warnedIssues.has(issue.id);
           const isFailed = state.failedFixes.has(issue.id);
-          const short = shortIssue(issue);
+          const short = shortIssue(issue, state.url);
           html += '<div class="issue-item severity-' + issue.severity + (isFixed ? ' fixed' : '') + (isWarned || isFailed ? ' warning' : '') + ' clickable' + (state.selectedIssueId === issue.id ? ' selected' : '') + '" onclick="highlightIssue(\'' + issue.id + '\', event)">' +
             '<div class="issue-header"><span class="issue-title">' + escapeHtml(short.title) + '</span>' +
             (isFixed
               ? '<span class="issue-severity" style="background:var(--success-bg);color:var(--success);">Resolved</span>'
               : '<span class="issue-severity">' + escapeHtml(issue.severity) + '</span>') +
             '</div>' +
-            '<div class="issue-desc">' + escapeHtml(short.detail) + '</div>' +
+            '<div class="issue-where"><b>Page:</b> ' + escapeHtml(short.where) + '</div>' +
+            '<div class="issue-desc"><b>What is wrong:</b> ' + escapeHtml(short.detail) + '</div>' +
             (short.fix ? '<div class="issue-fix"><b>Fix:</b> ' + escapeHtml(short.fix) + '</div>' : '') +
             '<div class="issue-category">' +
             (issue.context ? '<span style="color:var(--primary);font-weight:600;">Card: ' + escapeHtml(issue.context) + '</span>' : '') +
@@ -1310,9 +1312,23 @@
       pvHighlight.classList.add('show');
     }
 
-    // Turns any issue into a SHORT, plain-English card: title + one-line
-    // detail + a one-line "Fix:". Keeps every card to a couple of lines.
-    function shortIssue(issue) {
+    // Human-readable location from a page URL. Hash routes are turned into a
+    // breadcrumb like "site.com → projects → registrations → 748".
+    function issueWhere(pageUrl) {
+      const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n - 1).trimEnd() + '\u2026' : s; };
+      try {
+        const u = new URL(pageUrl);
+        const hash = (u.hash || '').replace(/^#\/?/, '').replace(/\/+$/, '');
+        const parts = hash ? hash.split('/') : (u.pathname || '').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+        return clip([u.hostname].concat(parts.length ? parts : ['Home']).join(' \u2192 '), 90);
+      } catch (e) {
+        return clip(pageUrl || 'Current page', 90);
+      }
+    }
+
+    // Turns any issue into a SHORT, plain-English card: title + where + one-line
+    // "What is wrong" + a one-line "Fix:".
+    function shortIssue(issue, pageUrl) {
       const rid = String(issue.ruleId || '').toLowerCase();
       const nm  = String(issue.name || '').toLowerCase();
       // [title, detail, fix]
@@ -1398,7 +1414,12 @@
         m = [issue.name || 'Issue', d.split(/[.!?]/)[0] || d, f.split(/[.!?]/)[0] || f];
       }
       const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n - 1).trimEnd() + '\u2026' : s; };
-      return { title: clip(m[0], 44), detail: clip(m[1], 92), fix: clip(m[2], 92) };
+      return {
+        title: clip(m[0], 44),
+        where: issueWhere(pageUrl || issue.page || issue.url || ''),
+        detail: clip(m[1], 92),
+        fix: clip(m[2], 92)
+      };
     }
 
     function helpSuggestion(issue) {
@@ -2282,9 +2303,10 @@
         const friendly = friendlyIssueText(issue);
         html += '<div class="issue-item severity-' + issue.severity + (isWarned || isFailed ? ' warning' : '') + ' clickable' + (compareState.selected === issue.id ? ' selected' : '') + '" onclick="highlightCompareIssue(\'' + issue.id + '\', event)">';
         html += '<div class="issue-header"><span class="issue-title">' + escapeHtml(friendly.title) + '</span><span class="issue-severity">' + issue.severity + '</span></div>';
-        html += '<div class="issue-desc">' + escapeHtml(friendly.desc) + '</div>';
+        html += '<div class="issue-where"><b>Page:</b> ' + escapeHtml(issueWhere(issue.url || compareState.urls && compareState.urls[0] || '')) + '</div>';
+        html += '<div class="issue-desc"><b>What is wrong:</b> ' + escapeHtml(friendly.desc) + '</div>';
         if (friendly.suggestion) {
-          html += '<div class="issue-suggestion">' + escapeHtml(friendly.suggestion) + '</div>';
+          html += '<div class="issue-fix"><b>Fix:</b> ' + escapeHtml(friendly.suggestion) + '</div>';
         }
         html += '<div class="issue-category"><span style="color:var(--primary);font-weight:600;">' + escapeHtml(issue.url) + '</span></div>';
         html += '<div class="issue-actions">';
@@ -2677,10 +2699,11 @@
           const isWarned = ssCompareState.warned.has(issue.id);
           const isFailed = ssCompareState.failed.has(issue.id);
           const bbox = issue.bbox;
-          const short = shortIssue(issue);
+          const short = shortIssue(issue, ssCompareState.file1Name || ssCompareState.file2Name || 'Uploaded screenshots');
           leftHtml += '<div class="issue-item severity-' + issue.severity + (isWarned || isFailed ? ' warning' : '') + ' clickable' + (ssCompareState.selected === issue.id ? ' selected' : '') + '" onclick="highlightScreenshotIssue(\'' + issue.id + '\', event)">';
           leftHtml += '<div class="issue-header"><span class="issue-title">' + escapeHtml(short.title) + '</span><span class="issue-severity">' + issue.severity + '</span></div>';
-          leftHtml += '<div class="issue-desc">' + escapeHtml(short.detail) + '</div>';
+          if (short.where && short.where !== 'Current page') leftHtml += '<div class="issue-where"><b>Page:</b> ' + escapeHtml(short.where) + '</div>';
+          leftHtml += '<div class="issue-desc"><b>What is wrong:</b> ' + escapeHtml(short.detail) + '</div>';
           if (short.fix) leftHtml += '<div class="issue-fix"><b>Fix:</b> ' + escapeHtml(short.fix) + '</div>';
           leftHtml += '<div class="issue-actions">';
           leftHtml += '<button class="btn-fix" onclick="applyScreenshotFix(\'' + issue.id + '\')">Apply Fix</button>';
@@ -3088,13 +3111,15 @@
       const isFixed = scanAllState.fixed.has(issue._key);
       const isWarned = scanAllState.warned.has(issue._key);
       const isFailed = scanAllState.failed.has(issue._key);
-      const short = shortIssue(issue);
+      const page = scanAllState.pages[pageIdx] || {};
+      const short = shortIssue(issue, page.url);
       let html = '<div class="issue-item severity-' + issue.severity + (isFixed ? ' fixed' : '') + (isWarned || isFailed ? ' warning' : '') + ' clickable' + (scanAllState.selected === issue._key ? ' selected' : '') + '" onclick="highlightScanAllIssue(\'' + issue._key + '\',' + pageIdx + ', event)">';
       html += '<div class="issue-header"><span class="issue-title">' + escapeHtml(short.title) + '</span>' +
         (isFixed
           ? '<span class="issue-severity" style="background:var(--success-bg);color:var(--success);">Resolved</span>'
           : '<span class="issue-severity">' + escapeHtml(issue.severity) + '</span>') + '</div>';
-      html += '<div class="issue-desc">' + escapeHtml(short.detail) + '</div>';
+      html += '<div class="issue-where"><b>Page:</b> ' + escapeHtml(short.where) + '</div>';
+      html += '<div class="issue-desc"><b>What is wrong:</b> ' + escapeHtml(short.detail) + '</div>';
       if (short.fix) html += '<div class="issue-fix"><b>Fix:</b> ' + escapeHtml(short.fix) + '</div>';
       html += '<div class="issue-category">' +
         (issue.context ? '<span style="color:var(--primary);font-weight:600;">Card: ' + escapeHtml(issue.context) + '</span>' : '') +
