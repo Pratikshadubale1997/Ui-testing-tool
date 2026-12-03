@@ -200,18 +200,29 @@ async function preparePageForScreenshot(page) {
     if (page.isClosed()) return;
     await page.evaluate(async () => {
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-      const step = Math.max(400, Math.floor(window.innerHeight * 0.8));
-      const maxY = Math.min(document.body.scrollHeight, 12000);
-      let steps = 0;
-      for (let y = 0; y < maxY && steps < 20; y += step) {
-        window.scrollTo(0, y);
-        steps++;
-        await sleep(60);
+      // Scroll the window AND any inner scroll box. Many SPAs pin the layout to
+      // the viewport, so their real content is inside a scrollable <main>.
+      const inner = [];
+      document.querySelectorAll('body *').forEach(el => {
+        if (el === document.body || el === document.documentElement) return;
+        const cs = getComputedStyle(el);
+        if (!/(auto|scroll)/.test(cs.overflowY)) return;
+        if (el.clientHeight < 60 || el.scrollHeight <= el.clientHeight + 20) return;
+        inner.push(el);
+      });
+      const targets = [null].concat(inner.slice(0, 6));
+      for (const el of targets) {
+        const maxY = el ? el.scrollHeight : Math.min(document.body.scrollHeight, 12000);
+        const step = Math.max(300, Math.floor((el ? el.clientHeight : window.innerHeight) * 0.8));
+        let steps = 0;
+        for (let y = 0; y < maxY && steps < 16; y += step) {
+          if (el) el.scrollTop = y; else window.scrollTo(0, y);
+          steps++;
+          await sleep(40);
+        }
+        if (el) el.scrollTop = 0; else window.scrollTo(0, 0);
+        await sleep(80);
       }
-      window.scrollTo(0, maxY);
-      await sleep(120);
-      window.scrollTo(0, 0);
-      await sleep(120);
       // Force native lazy images to load
       document.querySelectorAll('img[loading="lazy"]').forEach(img => { img.loading = 'eager'; });
     });
@@ -235,6 +246,79 @@ async function preparePageForScreenshot(page) {
   } catch (e) {}
 
   try { await page.waitForTimeout(250); } catch (e) {}
+}
+
+// SPAs often pin the layout to the viewport (height:100vh) and put all real
+// content inside an internal scroll box. A plain full-page screenshot of such a
+// page is only one viewport tall, so the lower content is missing. Expand every
+// genuine inner scroll box to its full content height for the screenshot, then
+// restore the original styles so analysis still sees the real page.
+async function expandScrollableContent(page) {
+  try {
+    await page.evaluate(() => {
+      const saved = [];
+      // A 100vh app often clips its own document. Open the root so the
+      // expanded content actually increases the full-page capture height.
+      [document.documentElement, document.body].forEach(el => {
+        saved.push({
+          el,
+          height: el.style.height, maxHeight: el.style.maxHeight, minHeight: el.style.minHeight,
+          overflowY: el.style.overflowY, overflowX: el.style.overflowX
+        });
+        el.style.height = 'auto';
+        el.style.maxHeight = 'none';
+        el.style.minHeight = '0px';
+        el.style.overflowY = 'visible';
+        el.style.overflowX = 'visible';
+      });
+      for (let pass = 0; pass < 4; pass++) {
+        const boxes = [];
+        document.querySelectorAll('body *').forEach(el => {
+          if (el === document.body || el === document.documentElement) return;
+          if (saved.some(s => s.el === el)) return;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return;
+          if (!/(auto|scroll|hidden)/.test(cs.overflowY)) return;
+          if (el.clientHeight < 60) return;
+          if (el.scrollHeight <= el.clientHeight + 24) return;
+          boxes.push(el);
+        });
+        if (!boxes.length) break;
+        boxes.forEach(el => {
+          saved.push({
+            el,
+            height: el.style.height,
+            maxHeight: el.style.maxHeight,
+            minHeight: el.style.minHeight,
+            overflowY: el.style.overflowY,
+            overflowX: el.style.overflowX
+          });
+          el.style.height = el.scrollHeight + 'px';
+          el.style.maxHeight = 'none';
+          el.style.minHeight = '0px';
+          el.style.overflowY = 'visible';
+          el.style.overflowX = 'visible';
+        });
+      }
+      window.__uiAgentScrollRestore = saved;
+    });
+  } catch (e) {}
+}
+
+async function restoreScrollableContent(page) {
+  try {
+    await page.evaluate(() => {
+      const saved = window.__uiAgentScrollRestore || [];
+      saved.forEach(s => {
+        s.el.style.height = s.height;
+        s.el.style.maxHeight = s.maxHeight;
+        s.el.style.minHeight = s.minHeight;
+        s.el.style.overflowY = s.overflowY;
+        s.el.style.overflowX = s.overflowX;
+      });
+      window.__uiAgentScrollRestore = null;
+    });
+  } catch (e) {}
 }
 
 // Chromium's full-page capture only renders position:fixed/sticky elements in
@@ -326,15 +410,18 @@ async function captureFullPage(page) {
     try {
       if (page.isClosed()) return null;
       await preparePageForScreenshot(page);
+      await expandScrollableContent(page);
       await stretchFixedSidebar(page);
       try {
         return await page.screenshot({ type: 'png', fullPage: true });
       } finally {
         await restoreFixedSidebar(page);
+        await restoreScrollableContent(page);
       }
     } catch (e) {
       console.log(`  [WARN] Full-page screenshot attempt ${attempt} failed: ${e.message}`);
       await restoreFixedSidebar(page);
+      await restoreScrollableContent(page);
       try { await page.waitForNetworkIdle({ idleTime: 700, timeout: 7000 }); } catch (_) {}
       try { await page.waitForTimeout(1200); } catch (_) {}
     }
