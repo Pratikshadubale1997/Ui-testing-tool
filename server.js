@@ -1196,11 +1196,21 @@ function isTrivialDiff(detail) {
   return pairCount > 0; // every measured difference was imperceptible
 }
 
-// Pure navigation/layout preferences. These are not defects, so they stay out
-// of the issue list; font/button/action/data problems are reported.
+// Generic style-variation rules are intentionally hidden. Different text levels,
+// button roles and icon types are supposed to look different; reporting them as
+// defects creates noise. Cross-page like-for-like differences are still reported
+// by /compare, and real accessibility/content issues stay visible.
 const LOW_VALUE_RULES = new Set([
-  // Only pure navigation/layout preferences stay hidden. Font, button, action
-  // and data inconsistencies are real defects and must be reported.
+  'inconsistent-font-size', 'inconsistent-font-weight',
+  'inconsistent-line-height', 'inconsistent-text-align',
+  'inconsistent-card-margin', 'inconsistent-section-padding',
+  'inconsistent-header-padding', 'inconsistent-footer-padding',
+  'inconsistent-link-color', 'inconsistent-button-style',
+  'inconsistent-input-style', 'ux-mixed-icon-styles',
+  // Broad heuristics that cannot be verified from the DOM alone.
+  'ux-no-live-region',
+  // Mobile layout is explicitly out of scope for this agent.
+  'ux-fixed-width', 'ux-no-viewport', 'ux-no-responsive',
   'ux-deep-nav', 'ux-no-breadcrumbs', 'ux-many-ctas',
   'ux-no-lazy-load', 'ux-positive-tabindex', 'ux-no-external-indicator'
 ]);
@@ -1213,7 +1223,9 @@ function filterValidIssues(issues, dedupeTitles = true) {
     i && i.name && i.detail &&
     i.bbox && i.bbox.width >= 1 && i.bbox.height >= 1 &&
     !isTrivialDiff(i.detail) &&
-    !LOW_VALUE_RULES.has(i.ruleId)
+    !LOW_VALUE_RULES.has(i.ruleId) &&
+    // The developer-only toolbar is not part of the user-facing app.
+    !/dev-tools|devtools/i.test(i.selector || '')
   );
   if (!dedupeTitles) return valid;
   // Pass 2 — de-duplicate by title: one entry per unique issue title.
