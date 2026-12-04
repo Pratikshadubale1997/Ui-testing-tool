@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
@@ -198,32 +198,12 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
 async function preparePageForScreenshot(page) {
   try {
     if (page.isClosed()) return;
-    await page.evaluate(async () => {
-      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-      // Scroll the window AND any inner scroll box. Many SPAs pin the layout to
-      // the viewport, so their real content is inside a scrollable <main>.
-      const inner = [];
-      document.querySelectorAll('body *').forEach(el => {
-        if (el === document.body || el === document.documentElement) return;
-        const cs = getComputedStyle(el);
-        if (!/(auto|scroll)/.test(cs.overflowY)) return;
-        if (el.clientHeight < 60 || el.scrollHeight <= el.clientHeight + 20) return;
-        inner.push(el);
-      });
-      const targets = [null].concat(inner.slice(0, 6));
-      for (const el of targets) {
-        const maxY = el ? el.scrollHeight : Math.min(document.body.scrollHeight, 12000);
-        const step = Math.max(300, Math.floor((el ? el.clientHeight : window.innerHeight) * 0.8));
-        let steps = 0;
-        for (let y = 0; y < maxY && steps < 16; y += step) {
-          if (el) el.scrollTop = y; else window.scrollTo(0, y);
-          steps++;
-          await sleep(40);
-        }
-        if (el) el.scrollTop = 0; else window.scrollTo(0, 0);
-        await sleep(80);
-      }
-      // Force native lazy images to load
+    // Do NOT scroll the page or its inner boxes here. Scrolling a SPA can make
+    // virtualised data tables unmount their off-screen rows, so the following
+    // full-page capture silently loses most of the content (wrong screenshot ⇒
+    // wrong analysis). Full height is revealed by expandScrollableContent()
+    // instead, and lazy images are forced to load below.
+    await page.evaluate(() => {
       document.querySelectorAll('img[loading="lazy"]').forEach(img => { img.loading = 'eager'; });
     });
   } catch (e) {}
@@ -337,7 +317,8 @@ async function stretchFixedSidebar(page) {
         const r = el.getBoundingClientRect();
         // Left-edge vertical panel. Geometry alone is used here because apps
         // use many class naming conventions for their menu (sider, panel...).
-        if (r.left > 8 || r.top > 8 || r.width < 100 || r.height < 100) return;
+        // Icon-only rails can be as narrow as ~64px, so use a low width floor.
+        if (r.left > 8 || r.top > 8 || r.width < 56 || r.height < 100) return;
         if (r.height >= initialHeight - 10) return;
         candidates.push(el);
       });
@@ -406,6 +387,59 @@ async function restoreFixedSidebar(page) {
 // Takes a full-page screenshot without ever breaking the scan: retries once
 // after a navigation, then falls back to a viewport screenshot.
 async function captureFullPage(page) {
+  if (page.isClosed()) return null;
+
+  // Many SPAs pin themselves to 100vh and keep the real content inside an
+  // inner scroll box. Resizing/expanding that box after load makes virtualised
+  // tables drop their rows, so a plain full-page capture would silently show
+  // a nearly empty table (and a cut-off left menu). Instead, size the browser
+  // TALLER and re-navigate so the app renders every row itself, then take a
+  // single viewport screenshot. The fixed sidebar then spans the whole image.
+  try {
+    const need = await page.evaluate(() => {
+      const vh = window.innerHeight;
+      let hidden = 0;
+      document.querySelectorAll('body *').forEach(el => {
+        if (el === document.body || el === document.documentElement) return;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return;
+        if (!/(auto|scroll)/.test(cs.overflowY)) return;
+        if (el.clientHeight < 200) return;
+        hidden = Math.max(hidden, el.scrollHeight - el.clientHeight);
+      });
+      return { vh, hidden };
+    });
+    if (need.hidden > 100) {
+      const targetH = Math.min(Math.max(need.vh + need.hidden + 180, need.vh + 240), 6000);
+      if (targetH > need.vh + 120) {
+        const vp = page.viewport();
+        const targetUrl = page.url();
+        await page.setViewport({ width: vp.width, height: targetH });
+        // Some SPAs show "No record found" on a soft reload but load fine on a
+        // fresh navigation, so navigate (not reload) and retry if data is empty.
+        for (let nav = 0; nav < 2; nav++) {
+          await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+          try { await page.waitForNetworkIdle({ idleTime: 500, timeout: 10000 }); } catch (_) {}
+          const ok = await page.waitForFunction(() => {
+            const body = document.querySelector('table tbody');
+            return !body || body.querySelectorAll('tr').length >= 2;
+          }, { timeout: 12000 }).then(() => true).catch(() => false);
+          if (ok) break;
+        }
+        await page.waitForTimeout(1200);
+        try {
+          return await page.screenshot({ type: 'png' });
+        } catch (e) {
+          console.log(`  [WARN] tall-viewport capture failed: ${e.message}`);
+        }
+      }
+    }
+  } catch (e) {
+    console.log(`  [WARN] tall-viewport preparation failed: ${e.message}`);
+  }
+
+  // Normal pages: expand inner boxes and stretch fixed left menus, capture
+  // the full document, then restore the original styles.
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       if (page.isClosed()) return null;
