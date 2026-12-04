@@ -2439,7 +2439,7 @@
 
       const issue = compareState.issues.find(i => i.id === key);
       const idx = issue && issue.url ? compareState.urlMap[issue.url] : -1;
-      let bbox = issue && issue.bbox;
+      const bbox = issue && issue.bbox;
 
       // Clear previous highlights
       $('compPvHighlight').classList.remove('show');
@@ -2447,20 +2447,10 @@
 
       if (!issue) return;
 
-      // If no bbox from server, try to get it from the screenshot dimensions
-      if (!bbox && issue.selector) {
-        // Try to find element on agent page by selector for a rough bbox
-        try {
-          const el = document.querySelector(issue.selector);
-          if (el) {
-            const r = el.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) {
-              bbox = { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
-            }
-          }
-        } catch (e) {}
-      }
-
+      // Note: never look up issue.selector in this tool's own document. Those
+      // selectors describe the target app, so matching them here highlights an
+      // unrelated element of the agent UI. Only use the bbox captured server-side
+      // against that page's screenshot.
       if (!bbox) {
         showToast('No coordinates available for "' + issue.name + '"', 'info');
         return;

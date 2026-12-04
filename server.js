@@ -106,8 +106,14 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
   // Extra wait for SPAs that lazy-load after initial render
   await page.waitForTimeout(2000);
 
-  // If the page still looks blank, try waiting longer (some SPAs are slow)
-  const bodyText = await page.evaluate(() => (document.body?.innerText || '').trim());
+  // If the page still looks blank, try waiting longer (some SPAs are slow).
+  // Guard against a redirect that lands while we are reading the DOM.
+  let bodyText = '';
+  try {
+    bodyText = await page.evaluate(() => (document.body?.innerText || '').trim());
+  } catch (e) {
+    bodyText = '';
+  }
   if (bodyText.length < 30) {
     console.log(`  [INFO] Page body has minimal content (${bodyText.length} chars), waiting extra 5s...`);
     await page.waitForTimeout(5000);
@@ -389,14 +395,18 @@ async function restoreFixedSidebar(page) {
 async function captureFullPage(page) {
   if (page.isClosed()) return null;
 
-  // Many SPAs pin themselves to 100vh and keep the real content inside an
+  // Some SPAs pin themselves to 100vh and keep the real content inside an
   // inner scroll box. Resizing/expanding that box after load makes virtualised
   // tables drop their rows, so a plain full-page capture would silently show
   // a nearly empty table (and a cut-off left menu). Instead, size the browser
   // TALLER and re-navigate so the app renders every row itself, then take a
   // single viewport screenshot. The fixed sidebar then spans the whole image.
+  // The same path also retries when a data page renders "No record found"
+  // because these SPAs occasionally return an empty table on the first load.
+  let usedTallCapture = false;
+  const originalViewport = page.viewport();
   try {
-    const need = await page.evaluate(() => {
+    const measure = () => page.evaluate(() => {
       const vh = window.innerHeight;
       let hidden = 0;
       document.querySelectorAll('body *').forEach(el => {
@@ -407,31 +417,72 @@ async function captureFullPage(page) {
         if (el.clientHeight < 200) return;
         hidden = Math.max(hidden, el.scrollHeight - el.clientHeight);
       });
-      return { vh, hidden };
+      const table = document.querySelector('table');
+      const rows = table ? table.querySelectorAll('tbody tr').length : null;
+      // A scrollable table that only shows a few rows usually renders more when
+      // the viewport is taller, so flag it for a tall re-capture.
+      let scrollTable = false;
+      document.querySelectorAll('body *').forEach(el => {
+        if (el === document.body || el === document.documentElement) return;
+        if (!el.querySelector('table')) return;
+        const cs = getComputedStyle(el);
+        if (/(auto|scroll)/.test(cs.overflowY) && el.clientHeight >= 200) scrollTable = true;
+      });
+      const text = (document.body && document.body.innerText) || '';
+      const emptyish = /no record found|no data found|no results found/i.test(text) ||
+        (!!table && rows !== null && rows <= 1 && /no record|no data|no results/i.test(text));
+      return { vh, hidden, rows, emptyish, scrollTable };
     });
-    if (need.hidden > 100) {
-      const targetH = Math.min(Math.max(need.vh + need.hidden + 180, need.vh + 240), 6000);
-      if (targetH > need.vh + 120) {
-        const vp = page.viewport();
-        const targetUrl = page.url();
-        await page.setViewport({ width: vp.width, height: targetH });
-        // Some SPAs show "No record found" on a soft reload but load fine on a
-        // fresh navigation, so navigate (not reload) and retry if data is empty.
-        for (let nav = 0; nav < 2; nav++) {
+
+    const targetUrl = page.url();
+    const m = await measure();
+    const growForContent = m.hidden > 100;
+    const growForTable = m.scrollTable && (m.rows === null || m.rows < 12);
+    if (growForContent || growForTable || m.emptyish) {
+      let targetH = m.vh + Math.max(m.hidden, 900) + 180;
+      if (m.emptyish && !growForContent && !growForTable) {
+        targetH = Math.max(m.vh + 800, 1600);
+      }
+      targetH = Math.min(Math.max(targetH, 1600), 3600);
+      await page.setViewport({ width: originalViewport.width, height: targetH });
+      // Some SPAs show "No record found" on a soft reload but load fine on a
+      // fresh navigation. Retry the SAME height — escalating the height makes
+      // some apps drop their rows entirely instead of loading more.
+      for (let nav = 0; nav < 3; nav++) {
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        try { await page.waitForNetworkIdle({ idleTime: 500, timeout: 10000 }); } catch (_) {}
+        const ok = await page.waitForFunction(() => {
+          const body = document.querySelector('table tbody');
+          return !body || body.querySelectorAll('tr').length >= 2;
+        }, { timeout: 12000 }).then(() => true).catch(() => false);
+        if (ok) break;
+      }
+      await page.waitForTimeout(1200);
+      usedTallCapture = true;
+
+      // If the rows that arrived are still taller than the viewport, grow once
+      // more. Only do this when data is present, so an empty table is never
+      // escalated into a taller empty screenshot.
+      const after = await measure();
+      if (after.rows !== null && after.rows >= 2 && after.hidden > 100) {
+        const taller = Math.min(after.vh + after.hidden + 180, 6000);
+        if (taller > after.vh + 120) {
+          await page.setViewport({ width: originalViewport.width, height: taller });
           await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
           try { await page.waitForNetworkIdle({ idleTime: 500, timeout: 10000 }); } catch (_) {}
-          const ok = await page.waitForFunction(() => {
+          await page.waitForFunction(() => {
             const body = document.querySelector('table tbody');
             return !body || body.querySelectorAll('tr').length >= 2;
-          }, { timeout: 12000 }).then(() => true).catch(() => false);
-          if (ok) break;
+          }, { timeout: 12000 }).catch(() => {});
+          await page.waitForTimeout(1200);
         }
-        await page.waitForTimeout(1200);
-        try {
-          return await page.screenshot({ type: 'png' });
-        } catch (e) {
-          console.log(`  [WARN] tall-viewport capture failed: ${e.message}`);
-        }
+      }
+    }
+    if (usedTallCapture) {
+      try {
+        return await page.screenshot({ type: 'png' });
+      } catch (e) {
+        console.log(`  [WARN] tall-viewport capture failed: ${e.message}`);
       }
     }
   } catch (e) {
@@ -466,6 +517,59 @@ async function captureFullPage(page) {
     console.log(`  [WARN] Fallback screenshot failed: ${e.message}`);
   }
   return null;
+}
+
+// captureFullPage() may grow the viewport and re-navigate so a virtual table
+// renders all of its rows. Element boxes measured before that shot no longer
+// line up with the final layout, so re-measure every recorded sample on the
+// page as it is now. When a selector matches more than one element, prefer the
+// one whose width/height matches the sampled style — otherwise a generic
+// selector (e.g. `li`) would highlight an unrelated element in the screenshot.
+async function refreshElementBBoxes(page, data) {
+  if (!data || !data.elements || page.isClosed()) return;
+  const jobs = [];
+  for (const [type, elData] of Object.entries(data.elements)) {
+    ((elData && elData.samples) || []).forEach((sample, index) => {
+      if (!sample || !sample.selector) return;
+      jobs.push({
+        type,
+        index,
+        selector: sample.selector,
+        width: sample.props ? parseFloat(sample.props.width) : NaN,
+        height: sample.props ? parseFloat(sample.props.height) : NaN
+      });
+    });
+  }
+  if (!jobs.length) return;
+  let boxes;
+  try {
+    boxes = await page.evaluate((items) => {
+      return items.map(item => {
+        let nodes;
+        try { nodes = Array.from(document.querySelectorAll(item.selector)).slice(0, 80); } catch (e) { return null; }
+        let best = null;
+        let bestScore = Infinity;
+        for (const el of nodes) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 1 || r.height < 1) continue;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+          let score = 0;
+          if (Number.isFinite(item.width)) score += Math.abs(r.width - item.width);
+          if (Number.isFinite(item.height)) score += Math.abs(r.height - item.height);
+          if (score < bestScore) { bestScore = score; best = r; }
+        }
+        return best ? { x: best.x + window.scrollX, y: best.y + window.scrollY, width: best.width, height: best.height } : null;
+      });
+    }, jobs);
+  } catch (e) {
+    console.log(`  [WARN] bbox refresh failed: ${e.message}`);
+    return;
+  }
+  jobs.forEach((job, i) => {
+    const box = boxes && boxes[i];
+    if (box) data.elements[job.type].samples[job.index].bbox = box;
+  });
 }
 
 // Detects whether the current page is a login/authentication page.
@@ -1759,7 +1863,7 @@ const COMPARE_SCRIPT = `
     'header': ['header', '[class*="header"]', '[class*="topbar"]', '[id*="header"]'],
     'footer': ['footer', '[class*="footer"]', '[class*="bottom-bar"]', '[id*="footer"]'],
     'section': ['section', '[class*="section"]', 'main > div', '.container > div'],
-    'list-item': ['li', '[class*="list-item"]', '[class*="item"]', '.product-item', '.post-item'],
+    'list-item': ['li', '[class*="list-item"]', '[class*="list_item"]', '[class~="item"]', '.product-item', '.post-item'],
   };
 
   const PROPS = ${JSON.stringify(COMPARE_PROPS)};
@@ -1901,7 +2005,13 @@ app.post('/compare', async (req, res) => {
         // later (to data.url) can land on a different page after redirects or
         // SPA state changes, which produced screenshots of the wrong page.
         const ss = await captureFullPage(page);
+        // The shot may have changed the layout, so re-measure the samples used
+        // for highlighting against the page as it was actually captured.
+        if (ss) await refreshElementBBoxes(page, data);
         data.screenshot = ss ? ss.toString('base64') : null;
+        // Start the next page from the normal viewport instead of inheriting
+        // this page's tall capture height.
+        await page.setViewport({ width: 1280, height: 800 }).catch(() => {});
         pageData.push(data);
       } catch (err) {
         pageData.push({ title: '', url, elements: {}, error: err.message, screenshot: null });
@@ -2094,7 +2204,13 @@ function generateSuggestions(pageData, comparisons, issues) {
         // font/button/link style inconsistencies are actionable in every tab.
         const samples = p.info.samples || [];
         const domKey = JSON.stringify(p.info.dominant || {});
-        const sample = samples.find(s => JSON.stringify(s.props) !== domKey) || samples[0];
+        // Prefer a visible sample so the issue can be highlighted on the
+        // screenshot; hidden samples (e.g. a collapsed sidebar toggle) have no
+        // coordinates and would leave the issue with nothing to highlight.
+        const sample = samples.find(s => JSON.stringify(s.props) !== domKey && s.bbox && s.bbox.width > 0) ||
+          samples.find(s => s.bbox && s.bbox.width > 0) ||
+          samples.find(s => JSON.stringify(s.props) !== domKey) ||
+          samples[0];
         issues.push({
           id: 'style-issue-' + issues.length,
           ruleId: 'inconsistent-' + type.toLowerCase() + '-style',
@@ -2864,6 +2980,10 @@ app.post('/scan-all', async (req, res) => {
           screenshot: screenshot ? screenshot.toString('base64') : null,
         });
         console.log(`  [SCAN] ${finalUrl} -> ${issues.length} issues`);
+
+        // Next crawl starts from the normal viewport instead of inheriting a
+        // tall screenshot height.
+        await page.setViewport({ width: 1280, height: 800 }).catch(() => {});
 
         // Discover more internal links on this page
         const newLinks = await enqueueLinks();
