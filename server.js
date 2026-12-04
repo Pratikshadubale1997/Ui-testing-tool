@@ -1196,19 +1196,13 @@ function isTrivialDiff(detail) {
   return pairCount > 0; // every measured difference was imperceptible
 }
 
-// Subjective / low-value heuristic rules. These produce "suggestions", not real
-// defects, so they are hidden from the issue list.
+// Pure navigation/layout preferences. These are not defects, so they stay out
+// of the issue list; font/button/action/data problems are reported.
 const LOW_VALUE_RULES = new Set([
-  'inconsistent-font-weight', 'inconsistent-font-size',
-  'inconsistent-input-style', 'inconsistent-button-style',
-  'inconsistent-line-height', 'inconsistent-text-align', 'inconsistent-link-color',
-  'inconsistent-section-padding', 'inconsistent-header-padding',
-  'inconsistent-footer-padding', 'inconsistent-card-margin',
+  // Only pure navigation/layout preferences stay hidden. Font, button, action
+  // and data inconsistencies are real defects and must be reported.
   'ux-deep-nav', 'ux-no-breadcrumbs', 'ux-many-ctas',
-  'ux-no-progress', 'ux-no-back-option', 'ux-no-input-hints',
-  'ux-no-search', 'ux-no-lazy-load', 'ux-no-live-region',
-  'ux-no-empty-state', 'ux-no-success-feedback', 'ux-inconsistent-casing',
-  'ux-mixed-icon-styles', 'ux-positive-tabindex', 'ux-no-external-indicator'
+  'ux-no-lazy-load', 'ux-positive-tabindex', 'ux-no-external-indicator'
 ]);
 
 function filterValidIssues(issues, dedupeTitles = true) {
@@ -1963,7 +1957,7 @@ app.post('/compare', async (req, res) => {
     }
 
     // ─── GENERATE SUGGESTIONS ──────────────────────────────────────────────
-    const suggestions = generateSuggestions(pageData, comparisons);
+    const suggestions = generateSuggestions(pageData, comparisons, issues);
     res.json({ pages: pageData, comparisons, screenshots, suggestions, issues });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1971,7 +1965,7 @@ app.post('/compare', async (req, res) => {
 });
 
 // ─── SUGGESTIONS ENGINE ──────────────────────────────────────────────────
-function generateSuggestions(pageData, comparisons) {
+function generateSuggestions(pageData, comparisons, issues) {
   const suggestions = [];
 
   comparisons.forEach(comp => {
@@ -2050,6 +2044,23 @@ function generateSuggestions(pageData, comparisons) {
     const typeLabel = type.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, s => s.toUpperCase());
     pages.forEach(p => {
       if (p.info.variants > 2) {
+        // Surface these as real issue cards too, not just a text suggestion, so
+        // font/button/link style inconsistencies are actionable in every tab.
+        const samples = p.info.samples || [];
+        const domKey = JSON.stringify(p.info.dominant || {});
+        const sample = samples.find(s => JSON.stringify(s.props) !== domKey) || samples[0];
+        issues.push({
+          id: 'style-issue-' + issues.length,
+          ruleId: 'inconsistent-' + type.toLowerCase() + '-style',
+          name: 'Inconsistent ' + typeLabel + ' styles',
+          severity: p.info.variants > 5 ? 'high' : 'low',
+          category: 'ui-consistency',
+          selector: sample ? sample.selector : '',
+          detail: typeLabel + ' has ' + p.info.variants + ' different styles across ' + p.info.count + ' elements.',
+          recommendation: 'Use 1-2 consistent styles for all ' + typeLabel.toLowerCase() + ' elements.',
+          bbox: sample ? sample.bbox : null,
+          url: p.url
+        });
         suggestions.push({
           type: 'consistency',
           elementType: type,

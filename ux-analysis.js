@@ -383,7 +383,16 @@
   // 8. CONSISTENCY (UX-level)
   // =====================================================================
   (() => {
-    const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+      .filter(isVisible)
+      .filter(b => {
+        const t = (b.textContent || '').trim();
+        // Counts ("15"), notification badges and header/profile menu buttons are
+        // not action labels, so they must not trigger a casing issue.
+        if (!/[A-Za-z]/.test(t) || /^\d+$/.test(t)) return false;
+        if (b.closest('header, nav, [class*="user"], [id*="user"], [class*="profile"], [class*="avatar"]')) return false;
+        return true;
+      });
     if (buttons.length >= 3) {
       const casing = {};
       buttons.forEach(b => {
