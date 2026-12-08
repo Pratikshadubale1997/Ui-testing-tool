@@ -10,16 +10,47 @@ if (!isHosted) {
   app.use(cors());
   app.use(express.static(path.join(__dirname), { index: false }));
 } else {
-  const hostedRoutes = new Set(['GET /', 'GET /ui-testing-agent.html', 'GET /health/browser', 'POST /analyze']);
+  // The hosted build supports every tab (single scan, scan all, compare,
+  // screenshot compare, flows) just like the desktop app. Only manual login
+  // stays desktop-only, because it needs a visible browser window.
+  const desktopOnly = /^\/manual-login-(start|status|confirm)$/;
   app.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
-    if (!hostedRoutes.has(`${req.method} ${req.path}`)) {
+    if (desktopOnly.test(req.path)) {
       return res.status(404).json({ error: 'This feature is available in the desktop app.' });
     }
     next();
   });
 }
 app.use(express.json({ limit: isHosted ? '8kb' : '50mb' }));
+
+if (isHosted) {
+  // Keep the public deployment from being used as a generic proxy: only plain
+  // HTTPS targets are accepted, and obvious private/internal hosts are refused.
+  const privateHost = /^(localhost|127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|\.local$/i;
+  app.use((req, res, next) => {
+    if (req.method !== 'POST') return next();
+    const body = req.body || {};
+    const urls = [];
+    if (typeof body.url === 'string') urls.push(body.url);
+    if (typeof body.baseUrl === 'string') urls.push(body.baseUrl);
+    if (typeof body.startUrl === 'string') urls.push(body.startUrl);
+    if (Array.isArray(body.urls)) {
+      for (const value of body.urls) if (typeof value === 'string') urls.push(value);
+    }
+    for (const value of urls) {
+      try {
+        const parsed = new URL(value);
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || privateHost.test(parsed.hostname)) {
+          return res.status(400).json({ error: 'Use a public HTTPS URL without credentials.' });
+        }
+      } catch (e) {
+        return res.status(400).json({ error: 'Use a valid HTTPS URL.' });
+      }
+    }
+    next();
+  });
+}
 
 let browser;
 let browserMode = 'headless'; // 'headless' | 'manual'
