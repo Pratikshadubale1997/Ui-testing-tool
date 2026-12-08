@@ -2,6 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
+const { setTimeout: delay } = require('node:timers/promises');
+const { createHostedPage, isHosted, isScanUrlAllowed, launchHostedBrowser } = require('./hosted-browser');
 
 let puppeteer;
 try {
@@ -12,9 +14,20 @@ try {
 }
 
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.static(path.join(__dirname), { index: false }));
+if (!isHosted) {
+  app.use(cors());
+  app.use(express.static(path.join(__dirname), { index: false }));
+} else {
+  const hostedRoutes = new Set(['GET /', 'GET /ui-testing-agent.html', 'GET /health/browser', 'POST /analyze']);
+  app.use((req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (!hostedRoutes.has(`${req.method} ${req.path}`)) {
+      return res.status(404).json({ error: 'This feature is available in the desktop app.' });
+    }
+    next();
+  });
+}
+app.use(express.json({ limit: isHosted ? '8kb' : '50mb' }));
 
 let browser;
 let browserMode = 'headless'; // 'headless' | 'manual'
@@ -25,7 +38,7 @@ let savedSessionAvailable = false;
 const USER_DATA_DIR = path.join(__dirname, '.browser-profile');
 
 function manualLoginInProgress() {
-  return !!(browser && browser.isConnected() && browserMode === 'manual');
+  return !!(browser?.connected && browserMode === 'manual');
 }
 
 // Serialize browser launches: two simultaneous scan requests must never try
@@ -34,19 +47,19 @@ let browserLaunchPromise = null;
 
 async function getBrowser(mode) {
   const wantMode = mode || 'headless';
-  if (browser && browser.isConnected() && browserMode === wantMode) return browser;
+  if (browser?.connected && browserMode === wantMode) return browser;
   if (browserLaunchPromise) return browserLaunchPromise;
 
   browserLaunchPromise = (async () => {
-    if (browser && browser.isConnected()) {
+    if (browser?.connected) {
       await browser.close().catch(() => {});
       browser = null;
     }
     let lastErr;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        browser = await puppeteer.launch({
-          headless: wantMode === 'headless' ? 'new' : false,
+        browser = isHosted ? await launchHostedBrowser(puppeteer) : await puppeteer.launch({
+          headless: wantMode === 'headless',
           userDataDir: USER_DATA_DIR,
           args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
           defaultViewport: wantMode === 'manual' ? null : { width: 1280, height: 800 },
@@ -79,7 +92,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
   // Wait for SPA redirects/auth checks to settle (up to 15s)
   let lastUrl = '';
   for (let i = 0; i < 15; i++) {
-    await page.waitForTimeout(1000);
+    await delay(1000);
     const curUrl = page.url();
     if (curUrl === lastUrl) break;
     lastUrl = curUrl;
@@ -104,7 +117,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
   }
 
   // Extra wait for SPAs that lazy-load after initial render
-  await page.waitForTimeout(2000);
+  await delay(2000);
 
   // If the page still looks blank, try waiting longer (some SPAs are slow).
   // Guard against a redirect that lands while we are reading the DOM.
@@ -116,7 +129,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
   }
   if (bodyText.length < 30) {
     console.log(`  [INFO] Page body has minimal content (${bodyText.length} chars), waiting extra 5s...`);
-    await page.waitForTimeout(5000);
+    await delay(5000);
   }
 
   let loginAttempted = false;
@@ -130,7 +143,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
                document.querySelectorAll('h1, h2, h3, a, button, table').length > 5;
       }, { timeout: 30000 });
     } catch (e) {}
-    await page.waitForTimeout(2000);
+    await delay(2000);
   }
 
   // If credentials provided, try to find and fill login form — but never when
@@ -151,7 +164,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
         if (loggedIn) {
           const loginUrl = page.url();
           for (let i = 0; i < 15; i++) {
-            await page.waitForTimeout(1000);
+            await delay(1000);
             if (page.url() !== loginUrl) {
               console.log(`  [INFO] Redirected to: ${page.url()}`);
               break;
@@ -164,7 +177,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
               return text.length > 50 || document.querySelectorAll('h1, h2, a, button, table').length > 5;
             }, { timeout: 15000 });
           } catch (e) {}
-          await page.waitForTimeout(2000);
+          await delay(2000);
         }
 
         // Check if login succeeded.
@@ -195,7 +208,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
     } catch (e) {}
   }
 
-  await page.waitForTimeout(2000);
+  await delay(2000);
 }
 
 // Prepares a page before a full-page screenshot so NOTHING is missing:
@@ -231,7 +244,7 @@ async function preparePageForScreenshot(page) {
     });
   } catch (e) {}
 
-  try { await page.waitForTimeout(250); } catch (e) {}
+  try { await delay(250); } catch (e) {}
 }
 
 // SPAs often pin the layout to the viewport (height:100vh) and put all real
@@ -457,7 +470,7 @@ async function captureFullPage(page) {
         }, { timeout: 12000 }).then(() => true).catch(() => false);
         if (ok) break;
       }
-      await page.waitForTimeout(1200);
+      await delay(1200);
       usedTallCapture = true;
 
       // If the rows that arrived are still taller than the viewport, grow once
@@ -474,7 +487,7 @@ async function captureFullPage(page) {
             const body = document.querySelector('table tbody');
             return !body || body.querySelectorAll('tr').length >= 2;
           }, { timeout: 12000 }).catch(() => {});
-          await page.waitForTimeout(1200);
+          await delay(1200);
         }
       }
     }
@@ -508,7 +521,7 @@ async function captureFullPage(page) {
       await restoreFixedSidebar(page);
       await restoreScrollableContent(page);
       try { await page.waitForNetworkIdle({ idleTime: 700, timeout: 7000 }); } catch (_) {}
-      try { await page.waitForTimeout(1200); } catch (_) {}
+      try { await delay(1200); } catch (_) {}
     }
   }
   try {
@@ -782,18 +795,18 @@ async function attemptLogin(page, credentials) {
   // Wait until the login form disappears (up to ~20s)
   let loggedIn = false;
   for (let i = 0; i < 20; i++) {
-    await page.waitForTimeout(1000);
+    await delay(1000);
     try {
       if (!(await hasVisiblePasswordField(page))) { loggedIn = true; break; }
       // SPA logins often change the URL; short-circuit if we left the login page
       const url = page.url().toLowerCase();
       if (!/(login|log-in|signin|sign-in)/.test(url)) {
-        await page.waitForTimeout(1000);
+        await delay(1000);
         if (!(await hasVisiblePasswordField(page))) { loggedIn = true; break; }
       }
     } catch (e) {
       // Page might be navigating (context destroyed) - wait for it to settle
-      try { await page.waitForTimeout(3000); } catch (e2) {}
+      try { await delay(3000); } catch (e2) {}
       try {
         if (!(await hasVisiblePasswordField(page))) { loggedIn = true; break; }
       } catch (e3) { continue; }
@@ -1401,7 +1414,7 @@ app.post('/manual-login-start', async (req, res) => {
 
 app.get('/manual-login-status', async (req, res) => {
   try {
-    if (!browser || !browser.isConnected() || browserMode !== 'manual') {
+    if (!browser?.connected || browserMode !== 'manual') {
       return res.json({ active: false, loggedIn: false });
     }
     const pages = await browser.pages();
@@ -1439,8 +1452,11 @@ app.post('/manual-login-confirm', async (req, res) => {
 // ─── API ENDPOINTS ─────────────────────────────────────────────────────────
 
 app.post('/analyze', async (req, res) => {
-  const { url, username, password } = req.body;
+  const { url, username, password } = req.body || {};
   if (!url) return res.status(400).json({ error: 'URL is required' });
+  if (isHosted && (!isScanUrlAllowed(url) || username !== undefined || password !== undefined)) {
+    return res.status(400).json({ error: 'Use an approved HTTPS URL without login credentials.' });
+  }
 
   // Never kill the manual-login window mid-login.
   if (manualLoginInProgress()) {
@@ -1454,9 +1470,15 @@ app.post('/analyze', async (req, res) => {
   const credentials = (username && password) ? { username, password } : null;
 
   let page;
+  let context;
   try {
     const b = await getBrowser();
-    page = await b.newPage();
+    if (isHosted) {
+      context = await b.createBrowserContext();
+      page = await createHostedPage(context);
+    } else {
+      page = await b.newPage();
+    }
     await page.setViewport({ width: 1280, height: 800 });
     await page.setDefaultNavigationTimeout(60000);
 
@@ -1531,7 +1553,7 @@ app.post('/analyze', async (req, res) => {
       } catch (e) {
         console.log(`  [WARN] Analysis attempt ${attempt} failed: ${e.message}`);
         try { await page.waitForNetworkIdle({ idleTime: 700, timeout: 7000 }); } catch (_) {}
-        try { await page.waitForTimeout(1200); } catch (_) {}
+        try { await delay(1200); } catch (_) {}
       }
     }
     const issues = filterValidIssues([...uiIssues, ...uxIssues]);
@@ -1552,8 +1574,9 @@ app.post('/analyze', async (req, res) => {
   } catch (err) {
     if (page) await page.close().catch(() => {});
     console.log('[ANALYZE ERROR]', err.message);
-    console.log(err.stack);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: isHosted ? 'The scan could not finish. Check that the approved page is reachable and try again.' : err.message });
+  } finally {
+    if (context) await context.close().catch(() => {});
   }
 });
 
@@ -1620,7 +1643,7 @@ app.post('/recheck', async (req, res) => {
       }
       if (css.length > 0) {
         await page.addStyleTag({ content: css.join('\n') });
-        await page.waitForTimeout(500);
+        await delay(500);
       }
     }
 
@@ -1732,7 +1755,7 @@ app.post('/monitor', async (req, res) => {
     await navigateToPage(page, url);
 
     // Wait a bit to capture late-loading issues
-    await page.waitForTimeout(5000);
+    await delay(5000);
 
     await page.close();
 
@@ -2735,12 +2758,12 @@ app.post('/scan-all', async (req, res) => {
 
     // Wait for SPA to fully load
     try { await page.waitForNetworkIdle({ idleTime: 1000, timeout: 10000 }); } catch (e) {}
-    await page.waitForTimeout(3000);
+    await delay(3000);
 
     // If login was attempted but failed, try once more
     if (navResult.loginAttempted && !navResult.loginSucceeded && page.url().includes('/login') && credentials) {
       console.log(`  [SCAN] Still on login, waiting more...`);
-      await page.waitForTimeout(5000);
+      await delay(5000);
       if (await isLoginPage(page)) {
         console.log(`  [SCAN] Attempting login after wait...`);
         try {
@@ -2758,7 +2781,7 @@ app.post('/scan-all', async (req, res) => {
           const baseOrigin = new URL(url).origin;
           try {
             await page.goto(baseOrigin, { waitUntil: 'domcontentloaded', timeout: 30000 });
-            await page.waitForTimeout(3000);
+            await delay(3000);
             console.log(`  [SCAN] Re-navigated to ${page.url()} after login`);
           } catch (e) {}
         }
@@ -2915,7 +2938,7 @@ app.post('/scan-all', async (req, res) => {
             return true;
           }, { sels: NAV_SELECTOR, label }).catch(() => false);
           if (!clicked) continue;
-          await page.waitForTimeout(1500);
+          await delay(1500);
           try { await page.waitForNetworkIdle({ idleTime: 500, timeout: 4000 }); } catch (e) {}
           const cur = page.url();
           if (!cur.startsWith(baseOrigin) || isAuthProviderUrl(cur)) continue;
@@ -3172,7 +3195,9 @@ app.post('/dismissed', (req, res) => {
 // Each project persists its own dismissed issues, logs and fix history in
 // <project>.json under data/projects/, so work survives across sessions.
 const PROJECTS_DIR = path.join(__dirname, 'data', 'projects');
-try { fs.mkdirSync(PROJECTS_DIR, { recursive: true }); } catch (e) {}
+if (!isHosted) {
+  try { fs.mkdirSync(PROJECTS_DIR, { recursive: true }); } catch (e) {}
+}
 
 function sanitizeProjectName(name) {
   return String(name || '').trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 60);
@@ -3338,7 +3363,7 @@ async function runFlowStep(page, step) {
       const sel = step.selector;
       await page.waitForSelector(sel, { visible: true, timeout: 10000 });
       await page.click(sel);
-      await page.waitForTimeout(800);
+      await delay(800);
       return { status: 'pass', detail: 'Clicked ' + sel };
     }
     case 'type': {
@@ -3349,7 +3374,7 @@ async function runFlowStep(page, step) {
       return { status: 'pass', detail: 'Typed into ' + sel };
     }
     case 'wait':
-      await page.waitForTimeout(parseInt(step.value, 10) || 1500);
+      await delay(parseInt(step.value, 10) || 1500);
       return { status: 'pass', detail: 'Waited ' + (parseInt(step.value, 10) || 1500) + 'ms' };
     case 'expect': {
       const sel = step.selector;
@@ -3376,7 +3401,7 @@ async function runFlowStep(page, step) {
       await hit.frame.click(hit.selector, { clickCount: 3 });
       await hit.frame.type(hit.selector, q, { delay: 25 });
       await page.keyboard.press('Enter');
-      await page.waitForTimeout(1500);
+      await delay(1500);
       return { status: 'pass', detail: 'Searching for "' + q + '" in ' + hit.selector };
     }
     case 'nl-click': {
@@ -3389,7 +3414,7 @@ async function runFlowStep(page, step) {
       }
       await hit.frame.waitForSelector(hit.selector, { visible: true, timeout: 10000 });
       await hit.frame.click(hit.selector);
-      await page.waitForTimeout(1000);
+      await delay(1000);
       return { status: 'pass', detail: 'Clicked "' + label + '" (' + hit.selector + ')' };
     }
     case 'nl-type': {
@@ -3791,7 +3816,7 @@ app.post('/all-flows', async (req, res) => {
         });
         if (formInfo) {
           formFound = true;
-          try { await page.click(formInfo); await page.waitForTimeout(1200); const changed = await page.evaluate(() => { const t=(document.body.innerText||''); return t.length; }); formSubmitted = changed > 0; }
+          try { await page.click(formInfo); await delay(1200); const changed = await page.evaluate(() => { const t=(document.body.innerText||''); return t.length; }); formSubmitted = changed > 0; }
           catch (e) { }
         }
       } catch (e) { }
@@ -3820,7 +3845,7 @@ app.post('/all-flows', async (req, res) => {
         });
         if (detailSel) {
           detailFound = true;
-          try { await page.click(detailSel); await page.waitForTimeout(1500); detailOpened = true; } catch (e) {}
+          try { await page.click(detailSel); await delay(1500); detailOpened = true; } catch (e) {}
         }
       } catch (e) { }
     }
@@ -3847,11 +3872,25 @@ app.post('/all-flows', async (req, res) => {
   }
 });
 
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'ui-testing-agent.html'));
+app.get(['/', '/ui-testing-agent.html'], async (req, res, next) => {
+  const file = path.join(__dirname, 'ui-testing-agent.html');
+  if (!isHosted) return res.sendFile(file);
+  try {
+    const html = await fs.promises.readFile(file, 'utf8');
+    res.type('html').send(html.replace('<body>', '<body data-hosted>'));
+  } catch (error) {
+    next(error);
+  }
 });
-app.get('/ui-testing-agent.html', (req, res) => {
-  res.sendFile(path.join(__dirname, 'ui-testing-agent.html'));
+
+app.get('/health/browser', async (req, res) => {
+  try {
+    const instance = await getBrowser();
+    res.json({ chromium: instance.connected });
+  } catch (error) {
+    console.error('Browser health check failed:', error.message);
+    res.status(503).json({ chromium: false });
+  }
 });
 
 // ─── GLOBAL ERROR HANDLER ──────────────────────────────────────────────
@@ -3864,9 +3903,11 @@ app.use((err, req, res, next) => {
 
 // ─── START ─────────────────────────────────────────────────────────────────
 
-const PORT = process.env.PORT || 3456;
-app.listen(PORT, () => {
-  console.log(`\n  UI/UX Testing Agent running at:`);
-  console.log(`  http://localhost:${PORT}\n`);
-  console.log(`  Open in browser and enter any URL to analyze.\n`);
-});
+if (require.main === module) {
+  const port = process.env.PORT || 3456;
+  app.listen(port, () => {
+    console.log(`UI/UX Testing Agent running at http://localhost:${port}`);
+  });
+}
+
+module.exports = app;

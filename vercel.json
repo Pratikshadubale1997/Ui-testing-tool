@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm ci --ignore-scripts --no-audit --no-fund",
+  "buildCommand": "mkdir -p vercel-static",
+  "outputDirectory": "vercel-static",
+  "functions": {
+    "api/agent.js": {
+      "maxDuration": 60,
+      "includeFiles": "{ui-testing-agent.html,ux-analysis.js,node_modules/@sparticuz/chromium/bin/**}"
+    }
+  },
+  "rewrites": [
+    { "source": "/", "destination": "/api/agent?__agent_route=home" },
+    { "source": "/ui-testing-agent.html", "destination": "/api/agent?__agent_route=home" },
+    { "source": "/health/browser", "destination": "/api/agent?__agent_route=health" },
+    { "source": "/analyze", "destination": "/api/agent?__agent_route=analyze" }
+  ]
+}
