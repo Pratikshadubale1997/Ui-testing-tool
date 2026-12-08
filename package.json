@@ -3,6 +3,12 @@
   "version": "1.0.0",
   "description": "AI UI/UX Testing Agent - analyzes web apps for UI/UX issues",
   "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.18.2",
