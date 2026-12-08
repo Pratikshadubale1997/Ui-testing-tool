@@ -1,4 +1,4 @@
-const isHosted = process.env.VERCEL === '1';
+const isHosted = process.env.VERCEL === '1' || process.env.UI_AGENT_HOSTED === '1';
 const testLoginOrigin = 'https://appdev.hsehub.nl';
 const pagesSubmittingLogin = new WeakSet();
 const hsehubImageOrigins = new Set([
@@ -81,6 +81,15 @@ async function withHostedLogin(page, submit) {
 }
 
 async function launchHostedBrowser(puppeteer) {
+  const executablePath = process.env.UI_AGENT_CHROMIUM_EXECUTABLE;
+  if (executablePath) {
+    return puppeteer.launch({
+      executablePath,
+      headless: true,
+      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    });
+  }
+
   const { default: chromium } = await import('@sparticuz/chromium');
   return puppeteer.launch({
     args: chromium.args,
