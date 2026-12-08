@@ -315,6 +315,17 @@
       display: none;
     }
     .preview-frame-wrap .pv-img.show { display: block; }
+    #previewWrap {
+      display: block;
+      overflow: auto;
+    }
+    #previewWrap .pv-img {
+      width: 100%;
+      max-height: none;
+    }
+    @media (max-width: 900px) {
+      #previewWrap { max-height: 70vh; }
+    }
     .preview-frame-wrap .pv-spinner {
       position: absolute;
       top: 50%; left: 50%;
@@ -822,7 +833,7 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <script>
-    const state = { url: '', issues: [], fixes: new Map(), fixedIssues: new Set(), warnedIssues: new Set(), failedFixes: new Set(), currentFilter: 'all', resolvedCount: 0 };
+    const state = { url: '', capturedUrl: '', issues: [], fixes: new Map(), fixedIssues: new Set(), warnedIssues: new Set(), failedFixes: new Set(), currentFilter: 'all', resolvedCount: 0 };
 
     // Persisted ignored issues: { [url]: [issueName, ...] }.
     // Stored on the server (<project>/dismissed-issues.json) so ignored/resolved
@@ -1109,6 +1120,8 @@
       analyzeBtn.disabled = true;
       analyzeBtn.textContent = 'Analyzing...';
       state.issues = []; state.fixes.clear(); state.fixedIssues.clear(); state.warnedIssues.clear(); state.failedFixes.clear(); state.resolvedCount = 0; state.url = '';
+      state.capturedUrl = '';
+      previewWrap.scrollTop = 0;
 
       // Clear old screenshot and preview
       pvImg.src = '';
@@ -1153,12 +1166,13 @@
         }
 
         state.url = result.url;
+        state.capturedUrl = result.capturedUrl || result.url;
         let filteredCount = 0;
         state.issues = (result.issues || []).filter(i => {
           if (isIssueDismissed(result.url, i)) { filteredCount++; return false; }
           return true;
         });
-        urlDisplay.textContent = result.url;
+        urlDisplay.textContent = state.capturedUrl;
 
         // Show screenshot in preview
         if (result.screenshot) {
@@ -1195,7 +1209,7 @@
 
     // ΓöÇΓöÇΓöÇ RENDER ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
     function renderDashboard() {
-      setSubPath('scanSubPath', state.url);
+      setSubPath('scanSubPath', state.capturedUrl || state.url);
       const issues = state.issues;
       const total = issues.length;
       const fixed = state.resolvedCount;
@@ -1245,7 +1259,7 @@
           const isFixed = state.fixedIssues.has(issue.id);
           const isWarned = state.warnedIssues.has(issue.id);
           const isFailed = state.failedFixes.has(issue.id);
-          const short = shortIssue(issue, state.url);
+          const short = shortIssue(issue, state.capturedUrl || state.url);
           html += '<div class="issue-item severity-' + issue.severity + (isFixed ? ' fixed' : '') + (isWarned || isFailed ? ' warning' : '') + ' clickable' + (state.selectedIssueId === issue.id ? ' selected' : '') + '" onclick="highlightIssue(\'' + issue.id + '\', event)">' +
             '<div class="issue-header"><span class="issue-title">' + escapeHtml(short.title) + '</span>' +
             (isFixed
@@ -1299,11 +1313,11 @@
 
       const wrapRect = previewWrap.getBoundingClientRect();
       const imgRect = pvImg.getBoundingClientRect();
-      const scaleX = imgRect.width / pvImg.naturalWidth;
-      const scaleY = imgRect.height / pvImg.naturalHeight;
+      const scaleX = pvImg.clientWidth / pvImg.naturalWidth;
+      const scaleY = pvImg.clientHeight / pvImg.naturalHeight;
 
-      const imgLeft = imgRect.left - wrapRect.left;
-      const imgTop = imgRect.top - wrapRect.top;
+      const imgLeft = imgRect.left - wrapRect.left + previewWrap.scrollLeft + pvImg.clientLeft;
+      const imgTop = imgRect.top - wrapRect.top + previewWrap.scrollTop + pvImg.clientTop;
       const x = imgLeft + bbox.x * scaleX;
       const y = imgTop + bbox.y * scaleY;
       const w = bbox.width * scaleX;
@@ -1323,6 +1337,9 @@
       pvHighlight.style.width = w + 'px';
       pvHighlight.style.height = h + 'px';
       pvHighlight.classList.add('show');
+      if (y < previewWrap.scrollTop || y + h > previewWrap.scrollTop + previewWrap.clientHeight) {
+        previewWrap.scrollTop = Math.max(0, y - 20);
+      }
     }
 
     // Human-readable location from a page URL. Hash routes are turned into a
@@ -3103,6 +3120,8 @@
       if (page.error) { showToast('Page could not be scanned: ' + page.error, 'error'); return; }
 
       state.url = page.url;
+      state.capturedUrl = page.url;
+      previewWrap.scrollTop = 0;
       state.issues = (page.issues || []).map(i => ({ ...i, id: String(i.id != null ? i.id : i._key) }));
       state.fixes.clear(); state.fixedIssues.clear(); state.warnedIssues.clear(); state.failedFixes.clear();
       state.resolvedCount = 0; state.currentFilter = 'all'; state.selectedIssueId = null;

@@ -1542,8 +1542,18 @@ app.post('/analyze', async (req, res) => {
       });
     }
 
-    // Take screenshot (full page so all elements, including below-the-fold ones, can be highlighted)
-    const screenshot = await captureFullPage(page);
+    // Keep the hosted SPA at the viewport and route it settled on after login.
+    // Reloading or growing its viewport can re-render its virtualized list.
+    let screenshot;
+    if (isHosted) {
+      await preparePageForScreenshot(page);
+      screenshot = await page.screenshot({ type: 'png', fullPage: true, captureBeyondViewport: true })
+        .catch(() => page.screenshot({ type: 'png' }))
+        .catch(() => null);
+    } else {
+      screenshot = await captureFullPage(page);
+    }
+    const capturedUrl = page.url();
 
     // Run UI consistency analysis + UX analysis (accessibility, usability, content)
     // Retry once if the SPA navigates in the middle of the analysis.
@@ -1570,9 +1580,10 @@ app.post('/analyze', async (req, res) => {
 
     res.json({
       url,
+      capturedUrl,
       title,
       issues,
-      screenshot: screenshot ? screenshot.toString('base64') : null,
+      screenshot: screenshot ? Buffer.from(screenshot).toString('base64') : null,
       timestamp: new Date().toISOString(),
     });
   } catch (err) {

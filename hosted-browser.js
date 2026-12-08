@@ -50,11 +50,19 @@ async function createHostedPage(context, target) {
   await page.setBypassServiceWorker(true);
   await page.setRequestInterception(true);
   page.on('request', request => {
-    const sameOrigin = scanOrigin(request.url()) === targetOrigin;
+    const requestUrl = request.url();
+    const origin = scanOrigin(requestUrl);
+    const sameOrigin = origin === targetOrigin;
     const readOnly = request.method() === 'GET' || request.method() === 'HEAD';
+    const resource = request.resourceType();
+    const embeddedImage = resource === 'image' && requestUrl.startsWith('data:image/');
+    const hsehubFont = targetOrigin === testLoginOrigin && (
+      (resource === 'stylesheet' && origin === 'https://fonts.googleapis.com') ||
+      (resource === 'font' && origin === 'https://fonts.gstatic.com')
+    );
     const loginPost = request.method() === 'POST'
       && isHostedLoginAllowed(target) && pagesSubmittingLogin.has(page);
-    const allowed = sameOrigin && (readOnly || loginPost);
+    const allowed = (readOnly && (sameOrigin || embeddedImage || hsehubFont)) || (sameOrigin && loginPost);
     const action = allowed ? request.continue() : request.abort('blockedbyclient');
     action.catch(() => {});
   });
