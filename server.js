@@ -5,14 +5,6 @@ const fs = require('fs');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHostedPage, isHosted, isScanUrlAllowed, launchHostedBrowser } = require('./hosted-browser');
 
-let puppeteer;
-try {
-  puppeteer = require('puppeteer');
-} catch (e) {
-  console.error('Puppeteer not installed. Run: npm install');
-  process.exit(1);
-}
-
 const app = express();
 if (!isHosted) {
   app.use(cors());
@@ -51,6 +43,7 @@ async function getBrowser(mode) {
   if (browserLaunchPromise) return browserLaunchPromise;
 
   browserLaunchPromise = (async () => {
+    const puppeteer = await import('puppeteer');
     if (browser?.connected) {
       await browser.close().catch(() => {});
       browser = null;

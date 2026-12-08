@@ -1177,7 +1177,9 @@
       } catch (err) {
         emptyTitle.textContent = 'Failed';
         emptyText.textContent = err.message;
-        analysisStatus.textContent = 'Make sure the server is running (node server.js)';
+        analysisStatus.textContent = document.body.hasAttribute('data-hosted')
+          ? 'Try again, or check that your HTTPS URL is approved.'
+          : 'Make sure the server is running (node server.js)';
         analysisStatus.style.color = 'var(--danger)';
         setStatus('Error', 'error');
         showToast(err.message, 'error');
