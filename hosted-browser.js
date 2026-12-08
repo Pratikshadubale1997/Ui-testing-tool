@@ -1,4 +1,6 @@
 const isHosted = process.env.VERCEL === '1';
+const testLoginOrigin = 'https://appdev.hsehub.nl';
+const pagesSubmittingLogin = new WeakSet();
 
 function scanOrigin(value) {
   if (typeof value !== 'string') return null;
@@ -10,7 +12,7 @@ function scanOrigin(value) {
 }
 
 const approvedOrigins = new Set(
-  (process.env.UI_TEST_ORIGINS || 'https://example.com')
+  (process.env.UI_TEST_ORIGINS || `https://example.com,${testLoginOrigin}`)
     .split(',')
     .map(value => scanOrigin(value.trim()))
     .filter(Boolean),
@@ -18,6 +20,19 @@ const approvedOrigins = new Set(
 
 function isScanUrlAllowed(value) {
   return approvedOrigins.has(scanOrigin(value));
+}
+
+function isHostedLoginAllowed(value) {
+  return scanOrigin(value) === testLoginOrigin && isScanUrlAllowed(value);
+}
+
+async function withHostedLogin(page, submit) {
+  pagesSubmittingLogin.add(page);
+  try {
+    return await submit();
+  } finally {
+    pagesSubmittingLogin.delete(page);
+  }
 }
 
 async function launchHostedBrowser(puppeteer) {
@@ -29,16 +44,21 @@ async function launchHostedBrowser(puppeteer) {
   });
 }
 
-async function createHostedPage(context) {
+async function createHostedPage(context, target) {
   const page = await context.newPage();
+  const targetOrigin = scanOrigin(target);
   await page.setBypassServiceWorker(true);
   await page.setRequestInterception(true);
   page.on('request', request => {
-    const allowed = ['GET', 'HEAD'].includes(request.method()) && isScanUrlAllowed(request.url());
+    const sameOrigin = scanOrigin(request.url()) === targetOrigin;
+    const readOnly = request.method() === 'GET' || request.method() === 'HEAD';
+    const loginPost = request.method() === 'POST'
+      && isHostedLoginAllowed(target) && pagesSubmittingLogin.has(page);
+    const allowed = sameOrigin && (readOnly || loginPost);
     const action = allowed ? request.continue() : request.abort('blockedbyclient');
     action.catch(() => {});
   });
   return page;
 }
 
-module.exports = { createHostedPage, isHosted, isScanUrlAllowed, launchHostedBrowser };
+module.exports = { createHostedPage, isHosted, isHostedLoginAllowed, isScanUrlAllowed, launchHostedBrowser, withHostedLogin };

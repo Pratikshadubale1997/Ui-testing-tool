@@ -3,7 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const { setTimeout: delay } = require('node:timers/promises');
-const { createHostedPage, isHosted, isScanUrlAllowed, launchHostedBrowser } = require('./hosted-browser');
+const { createHostedPage, isHosted, isHostedLoginAllowed, isScanUrlAllowed, launchHostedBrowser, withHostedLogin } = require('./hosted-browser');
 
 const app = express();
 if (!isHosted) {
@@ -149,8 +149,10 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
       console.log(`  [INFO] Password field found, attempting login...`);
       const urlBeforeLogin = page.url();
       try {
-        const loggedIn = await attemptLogin(page, credentials);
-        if (loggedIn) console.log(`  [INFO] Login successful. Current URL: ${page.url()}`);
+        const loggedIn = isHosted
+          ? await withHostedLogin(page, () => attemptLogin(page, credentials))
+          : await attemptLogin(page, credentials);
+        if (loggedIn) console.log('  [INFO] Login successful.');
         else console.log(`  [WARN] Login form filled but may not have succeeded`);
 
         // Wait for SPA to redirect after login (up to 15s)
@@ -159,7 +161,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
           for (let i = 0; i < 15; i++) {
             await delay(1000);
             if (page.url() !== loginUrl) {
-              console.log(`  [INFO] Redirected to: ${page.url()}`);
+              console.log('  [INFO] Redirected after login.');
               break;
             }
           }
@@ -182,7 +184,7 @@ async function navigateToPage(page, url, timeout = 30000, credentials = null) {
         loginSucceeded = (urlChanged || noLoginForm) && !landedOnAuthProvider;
         console.log(`  [INFO] Login check: urlChanged=${urlChanged}, noLoginForm=${noLoginForm}, authProviderRedirect=${landedOnAuthProvider}`);
       } catch (e) {
-        console.log(`  [WARN] Login attempt failed: ${e.message}`);
+        console.log('  [WARN] Login attempt failed.');
       }
     } else {
       console.log(`  [INFO] No password field found, page may not need login`);
@@ -1447,8 +1449,17 @@ app.post('/manual-login-confirm', async (req, res) => {
 app.post('/analyze', async (req, res) => {
   const { url, username, password } = req.body || {};
   if (!url) return res.status(400).json({ error: 'URL is required' });
-  if (isHosted && (!isScanUrlAllowed(url) || username !== undefined || password !== undefined)) {
-    return res.status(400).json({ error: 'Use an approved HTTPS URL without login credentials.' });
+  if (isHosted && !isScanUrlAllowed(url)) {
+    return res.status(400).json({ error: 'Use an approved HTTPS URL.' });
+  }
+  if (isHosted && (username !== undefined || password !== undefined)) {
+    if (!isHostedLoginAllowed(url)) {
+      return res.status(400).json({ error: 'Leave the login fields blank for this site.' });
+    }
+    if (typeof username !== 'string' || !username.trim() || username.length > 320 ||
+        typeof password !== 'string' || !password || password.length > 1024) {
+      return res.status(400).json({ error: 'Enter both a valid username and password.' });
+    }
   }
 
   // Never kill the manual-login window mid-login.
@@ -1468,7 +1479,7 @@ app.post('/analyze', async (req, res) => {
     const b = await getBrowser();
     if (isHosted) {
       context = await b.createBrowserContext();
-      page = await createHostedPage(context);
+      page = await createHostedPage(context, url);
     } else {
       page = await b.newPage();
     }
@@ -1566,7 +1577,7 @@ app.post('/analyze', async (req, res) => {
     });
   } catch (err) {
     if (page) await page.close().catch(() => {});
-    console.log('[ANALYZE ERROR]', err.message);
+    console.log('[ANALYZE ERROR]', isHosted && credentials ? 'Authenticated scan failed.' : err.message);
     res.status(500).json({ error: isHosted ? 'The scan could not finish. Check that the approved page is reachable and try again.' : err.message });
   } finally {
     if (context) await context.close().catch(() => {});

@@ -489,8 +489,6 @@
     .hosted-scan-note { display: none; }
     [data-hosted] .hosted-scan-note { display: block; }
     [data-hosted] .site-header,
-    [data-hosted] #scanUser,
-    [data-hosted] #scanView .pw-wrap,
     [data-hosted] #scanView :is(.btn-fix, .btn-fix-all, .btn-ignore, .btn-recheck) { display: none; }
   </style>
 </head>
@@ -525,7 +523,7 @@
         </div>
         <button id="analyzeBtn" class="act">Analyze</button>
       </div>
-      <small class="hosted-scan-note">Scan an approved HTTPS page. Try https://example.com.</small>
+      <small class="hosted-scan-note">Use optional login fields for HSEHub test. For https://example.com, leave both blank.</small>
     </div>
     <div class="progress-bar">
       <div class="progress-bar-fill" id="progressFill"></div>
@@ -1064,8 +1062,11 @@
     // ΓöÇΓöÇΓöÇ API CALLS ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
     async function analyzeUrl(url) {
       const username = document.getElementById('scanUser').value.trim();
-      const password = document.getElementById('scanPass').value.trim();
+      const password = document.getElementById('scanPass').value;
       const body = { url };
+      if (document.body.hasAttribute('data-hosted') && Boolean(username) !== Boolean(password)) {
+        throw new Error('Enter both a username and password, or leave both fields blank.');
+      }
       if (username && password) { body.username = username; body.password = password; }
 
       const resp = await fetch('/analyze?' + Date.now(), {
