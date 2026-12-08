@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "installCommand": "npm ci --ignore-scripts --no-audit --no-fund",
-  "buildCommand": "mkdir -p vercel-static",
+  "buildCommand": "mkdir -p vercel-static && sed 's/<body>/<body data-hosted>/' ui-testing-agent.html > vercel-static/index.html && cp vercel-static/index.html vercel-static/ui-testing-agent.html",
   "outputDirectory": "vercel-static",
   "functions": {
     "api/agent.js": {
@@ -11,9 +11,13 @@
     }
   },
   "rewrites": [
-    { "source": "/", "destination": "/api/agent?__agent_route=home" },
-    { "source": "/ui-testing-agent.html", "destination": "/api/agent?__agent_route=home" },
-    { "source": "/health/browser", "destination": "/api/agent?__agent_route=health" },
-    { "source": "/analyze", "destination": "/api/agent?__agent_route=analyze" }
+    {
+      "source": "/health/browser",
+      "destination": "/api/agent?__agent_route=health"
+    },
+    {
+      "source": "/analyze",
+      "destination": "/api/agent?__agent_route=analyze"
+    }
   ]
 }
