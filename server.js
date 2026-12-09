@@ -47,7 +47,13 @@ const userDb = readUsers();
   if (!userDb.secret) { userDb.secret = crypto.randomBytes(32).toString('hex'); changed = true; }
   if (!userDb.users[AUTH_USER]) {
     const salt = crypto.randomBytes(16).toString('hex');
-    userDb.users[AUTH_USER] = { salt, hash: hashPassword(AUTH_PASSWORD, salt), created: Date.now() };
+    userDb.users[AUTH_USER] = {
+      salt,
+      hash: hashPassword(AUTH_PASSWORD, salt),
+      email: normalizeEmail(process.env.UI_AGENT_EMAIL),
+      ver: 1,
+      created: Date.now()
+    };
     changed = true;
   }
   if (changed) {
@@ -60,7 +66,9 @@ const userDb = readUsers();
 const AUTH_SECRET = process.env.UI_AGENT_SESSION_SECRET || userDb.secret;
 
 function authToken(username) {
-  const payload = Buffer.from(JSON.stringify({ u: username, e: Date.now() + AUTH_TTL_MS })).toString('base64url');
+  const user = userDb.users[username];
+  const ver = (user && user.ver) || 1;
+  const payload = Buffer.from(JSON.stringify({ u: username, v: ver, e: Date.now() + AUTH_TTL_MS })).toString('base64url');
   const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
   return payload + '.' + sig;
 }
@@ -76,7 +84,10 @@ function authValid(token) {
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return false;
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    return typeof data.e === 'number' && data.e > Date.now() && !!userDb.users[data.u];
+    const user = data.u && userDb.users[data.u];
+    return !!user &&
+      typeof data.e === 'number' && data.e > Date.now() &&
+      (user.ver || 1) === (data.v || 1);
   } catch (e) {
     return false;
   }
@@ -95,6 +106,21 @@ function readCookie(header, name) {
 }
 
 const USERNAME_RE = /^[A-Za-z0-9._-]{3,32}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const RESET_TTL_MS = 60 * 60 * 1000;
+
+function normalizeEmail(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function findUserByEmail(email) {
+  const target = normalizeEmail(email);
+  if (!target) return null;
+  for (const [name, user] of Object.entries(userDb.users)) {
+    if (normalizeEmail(user.email) === target) return { name, user };
+  }
+  return null;
+}
 
 function verifyLogin(username, password) {
   const user = userDb.users[username];
@@ -106,15 +132,23 @@ function verifyLogin(username, password) {
   return got.length === want.length && crypto.timingSafeEqual(got, want);
 }
 
-function createAccount(username, password) {
+function createAccount(username, password, email) {
   if (!USERNAME_RE.test(username)) {
     return 'Use 3-32 letters, numbers, dots, dashes or underscores for the username.';
   }
   if (String(password).length < 8) return 'Choose a password with at least 8 characters.';
+  if (!EMAIL_RE.test(normalizeEmail(email))) return 'Enter a valid email address.';
   if (userDb.users[username]) return 'That username is already taken.';
+  if (findUserByEmail(email)) return 'That email is already registered.';
   if (Object.keys(userDb.users).length >= 500) return 'This deployment has reached its account limit.';
   const salt = crypto.randomBytes(16).toString('hex');
-  userDb.users[username] = { salt, hash: hashPassword(password, salt), created: Date.now() };
+  userDb.users[username] = {
+    salt,
+    hash: hashPassword(password, salt),
+    email: normalizeEmail(email),
+    ver: 1,
+    created: Date.now()
+  };
   try {
     writeUsers(userDb);
   } catch (e) {
@@ -123,6 +157,85 @@ function createAccount(username, password) {
     return 'The account could not be saved. Please try again.';
   }
   return null;
+}
+
+// Reset links are signed with the session secret and carry the account's
+// password version, so a link stops working after it is used.
+function resetToken(email, ver) {
+  const payload = Buffer.from(JSON.stringify({
+    e: normalizeEmail(email),
+    x: Date.now() + RESET_TTL_MS,
+    v: ver
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update('reset|' + payload).digest('base64url');
+  return payload + '.' + sig;
+}
+
+function resetTokenValid(token) {
+  if (typeof token !== 'string') return null;
+  const dot = token.lastIndexOf('.');
+  if (dot < 1) return null;
+  const payload = token.slice(0, dot);
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update('reset|' + payload).digest('base64url');
+  const got = Buffer.from(token.slice(dot + 1));
+  const want = Buffer.from(expected);
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (typeof data.x !== 'number' || data.x <= Date.now()) return null;
+    const found = findUserByEmail(data.e);
+    if (!found || (found.user.ver || 1) !== data.v) return null;
+    return found;
+  } catch (e) {
+    return null;
+  }
+}
+
+function resetPassword(username, password) {
+  const user = userDb.users[username];
+  if (!user) return false;
+  const salt = crypto.randomBytes(16).toString('hex');
+  user.salt = salt;
+  user.hash = hashPassword(password, salt);
+  user.ver = (user.ver || 1) + 1;
+  writeUsers(userDb);
+  return true;
+}
+
+// Mail providers: Resend over HTTPS (no dependency) or SMTP via nodemailer.
+// Without either, the reset link is only written to the server log.
+async function sendResetEmail(to, link) {
+  const from = process.env.UI_AGENT_MAIL_FROM || 'UI/UX Agent <onboarding@resend.dev>';
+  const subject = 'Reset your UI/UX Agent password';
+  const text = 'Use this link to reset your password. It expires in one hour:\n\n' + link +
+    '\n\nIf you did not ask for this, you can ignore this email.';
+  const html = '<p>Use the button below to reset your password. The link expires in one hour.</p>' +
+    '<p><a href="' + link + '" style="display:inline-block;padding:10px 16px;background:#7FB800;color:#fff;' +
+    'border-radius:8px;text-decoration:none;font-family:sans-serif">Reset password</a></p>' +
+    '<p style="font-family:sans-serif;color:#46707B;font-size:13px">If you did not ask for this, you can ignore this email.</p>';
+
+  if (process.env.RESEND_API_KEY) {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ from, to: [to], subject, text, html })
+    });
+    if (!r.ok) throw new Error('Resend ' + r.status + ': ' + (await r.text()).slice(0, 200));
+    return true;
+  }
+
+  if (process.env.UI_AGENT_SMTP_URL) {
+    let nodemailer;
+    try { nodemailer = require('nodemailer'); } catch (e) {
+      throw new Error('nodemailer is not installed');
+    }
+    const transport = nodemailer.createTransport(process.env.UI_AGENT_SMTP_URL);
+    await transport.sendMail({ from, to, subject, text, html });
+    return true;
+  }
+
+  console.log('[auth] No mail provider configured. Password reset link for ' + to + ': ' + link);
+  return false;
 }
 
 // Simple brute-force guard: 8 failed tries per IP per 15 minutes.
@@ -144,7 +257,7 @@ function escapeHtml(value) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function authPage({ title, heading, sub, action, error, fields, footer }) {
+function authPage({ title, heading, sub, action, error, notice, fields, footer, script }) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -167,8 +280,20 @@ function authPage({ title, heading, sub, action, error, fields, footer }) {
   button { width: 100%; margin-top: 20px; padding: 11px 12px; font-size: 14px; font-weight: 600; color: #fff;
     background: #7FB800; border: 0; border-radius: 8px; cursor: pointer; }
   button:hover { background: #6fa400; }
+  .pw-wrap { position: relative; }
+  .pw-wrap input { padding-right: 42px; }
+  .pw-toggle { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); width: 28px; height: 28px;
+    margin: 0; padding: 0; display: flex; align-items: center; justify-content: center; color: #6b7f86;
+    background: transparent; border: 0; border-radius: 6px; box-shadow: none; cursor: pointer; }
+  .pw-toggle:hover { background: #eef3f5; color: #41808B; }
+  .pw-toggle svg { width: 18px; height: 18px; display: block; pointer-events: none; }
+  .pw-toggle .eye-off { display: none; }
+  .pw-toggle.on .eye { display: none; }
+  .pw-toggle.on .eye-off { display: block; }
   .error { margin: 0 0 6px; padding: 9px 11px; font-size: 12.5px; color: #8a1f1f;
     background: #fdecec; border: 1px solid #f3c2c2; border-radius: 8px; }
+  .notice { margin: 0 0 6px; padding: 9px 11px; font-size: 12.5px; color: #2f5d1a;
+    background: #eef8e4; border: 1px solid #c5e3a8; border-radius: 8px; }
   .alt { margin: 16px 0 0; font-size: 12.5px; text-align: center; color: #46707B; }
   .alt a { color: #41808B; font-weight: 600; text-decoration: none; }
   .alt a:hover { text-decoration: underline; }
@@ -179,31 +304,56 @@ function authPage({ title, heading, sub, action, error, fields, footer }) {
   <div class="brand">UI/UX <span>Agent</span></div>
   <h1>${escapeHtml(heading)}</h1>
   <p class="sub">${escapeHtml(sub)}</p>
-  ${error ? '<div class="error">' + escapeHtml(error) + '</div>' : ''}${fields}
+  ${error ? '<div class="error" role="alert">' + escapeHtml(error) + '</div>' : ''}${notice ? '<div class="notice" role="status">' + escapeHtml(notice) + '</div>' : ''}${fields}
   <button type="submit">${escapeHtml(heading)}</button>
   <p class="alt">${footer}</p>
 </form>
+<script>
+  function togglePassword(btn) {
+    var field = btn.parentNode.querySelector('input');
+    if (!field) return;
+    var show = field.type === 'password';
+    field.type = show ? 'text' : 'password';
+    btn.classList.toggle('on', show);
+    btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+  }
+  ${script || ''}
+</script>
 </body>
 </html>`;
 }
 
-function loginPage(error, username) {
+function passwordField(id, label, autocomplete, attrs) {
+  return `
+  <label for="${id}">${label}</label>
+  <div class="pw-wrap">
+    <input id="${id}" name="${id}" type="password" autocomplete="${autocomplete}" ${attrs || ''} required>
+    <button type="button" class="pw-toggle" onclick="togglePassword(this)" aria-label="Show password" title="Show password">
+      <svg class="eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>
+      <svg class="eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+    </button>
+  </div>`;
+}
+
+function loginPage(error, username, notice) {
   return authPage({
     title: 'Sign in',
     heading: 'Sign in',
     sub: 'This testing agent is protected. Sign in to continue.',
     action: '/login',
     error,
+    notice,
     fields: `
   <label for="username">Username</label>
   <input id="username" name="username" type="text" value="${escapeHtml(username)}" autocomplete="username" required autofocus>
-  <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="current-password" required>`,
-    footer: 'New here? <a href="/signup">Create an account</a>'
+  ${passwordField('password', 'Password', 'current-password')}`,
+    footer: 'New here? <a href="/signup">Create an account</a><br><a href="/forgot">Forgot password?</a>'
   });
 }
 
-function signupPage(error, username) {
+function signupPage(error, values) {
+  const username = (values && values.username) || '';
+  const email = (values && values.email) || '';
   return authPage({
     title: 'Create account',
     heading: 'Create account',
@@ -213,11 +363,54 @@ function signupPage(error, username) {
     fields: `
   <label for="username">Username</label>
   <input id="username" name="username" type="text" value="${escapeHtml(username)}" autocomplete="username" minlength="3" maxlength="32" required autofocus>
-  <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
-  <label for="confirm">Confirm password</label>
-  <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required>`,
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" value="${escapeHtml(email)}" autocomplete="email" required>
+  ${passwordField('password', 'Password', 'new-password', 'minlength="8"')}
+  ${passwordField('confirm', 'Confirm password', 'new-password', 'minlength="8"')}`,
     footer: 'Already have an account? <a href="/login">Sign in</a>'
+  });
+}
+
+function forgotPage(error, notice, email) {
+  return authPage({
+    title: 'Forgot password',
+    heading: 'Forgot password',
+    sub: 'Enter the email you used at sign-up and we will send a reset link.',
+    action: '/forgot',
+    error,
+    notice,
+    fields: `
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" value="${escapeHtml(email)}" autocomplete="email" required autofocus>`,
+    footer: 'Remembered it? <a href="/login">Back to sign in</a>',
+    script: error ? 'alert(' + JSON.stringify(error) + ');' : ''
+  });
+}
+
+function resetPage(token, error) {
+  return authPage({
+    title: 'Set a new password',
+    heading: 'Set a new password',
+    sub: 'Choose a new password for your account.',
+    action: '/reset',
+    error,
+    fields: `
+  <input type="hidden" name="token" value="${escapeHtml(token)}">
+  ${passwordField('password', 'New password', 'new-password', 'minlength="8"')}
+  ${passwordField('confirm', 'Confirm new password', 'new-password', 'minlength="8"')}`,
+    footer: '<a href="/login">Back to sign in</a>'
+  });
+}
+
+function resetLinkPage(message) {
+  return authPage({
+    title: 'Reset link',
+    heading: 'Reset link',
+    sub: 'This password reset link cannot be used.',
+    action: '/forgot',
+    error: message,
+    fields: '',
+    footer: '<a href="/forgot">Request a new reset link</a>'
   });
 }
 
@@ -263,9 +456,24 @@ if (AUTH_ENABLED) {
     return res.redirect('/');
   };
 
+  // Reset-request guard: at most 5 reset emails per IP per hour.
+  const resetUses = new Map();
+  function resetBlocked(ip) {
+    const entry = resetUses.get(ip);
+    if (!entry) return false;
+    if (Date.now() > entry.reset) { resetUses.delete(ip); return false; }
+    return entry.count >= 5;
+  }
+  function noteReset(ip) {
+    const entry = resetUses.get(ip);
+    if (entry && Date.now() <= entry.reset) entry.count += 1;
+    else resetUses.set(ip, { count: 1, reset: Date.now() + 60 * 60 * 1000 });
+  }
+
   app.get('/login', (req, res) => {
     if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return res.redirect('/');
-    res.type('html').send(loginPage(''));
+    const notice = req.query.reset === '1' ? 'Password updated. Sign in with your new password.' : '';
+    res.type('html').send(loginPage('', '', notice));
   });
 
   app.post('/login', (req, res) => {
@@ -285,26 +493,94 @@ if (AUTH_ENABLED) {
 
   app.get('/signup', (req, res) => {
     if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return res.redirect('/');
-    res.type('html').send(signupPage(''));
+    res.type('html').send(signupPage('', {}));
   });
 
   app.post('/signup', (req, res) => {
     const ip = req.ip || 'unknown';
     const username = String((req.body && req.body.username) || '').trim();
+    const email = normalizeEmail(req.body && req.body.email);
     const password = String((req.body && req.body.password) || '');
     const confirm = String((req.body && req.body.confirm) || '');
+    const values = { username, email };
     if (signupBlocked(ip)) {
-      return res.status(429).type('html').send(signupPage('Too many accounts from this network. Try again later.', username));
+      return res.status(429).type('html').send(signupPage('Too many accounts from this network. Try again later.', values));
     }
     if (password !== confirm) {
-      return res.status(400).type('html').send(signupPage('The two passwords do not match.', username));
+      return res.status(400).type('html').send(signupPage('The two passwords do not match.', values));
     }
-    const problem = createAccount(username, password);
+    const problem = createAccount(username, password, email);
     if (problem) {
-      return res.status(400).type('html').send(signupPage(problem, username));
+      return res.status(400).type('html').send(signupPage(problem, values));
     }
     noteSignup(ip);
     startSession(res, username);
+  });
+
+  app.get('/forgot', (req, res) => {
+    res.type('html').send(forgotPage('', '', ''));
+  });
+
+  app.post('/forgot', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    const email = normalizeEmail(req.body && req.body.email);
+    if (resetBlocked(ip)) {
+      return res.status(429).type('html').send(forgotPage('Too many reset requests. Try again later.', '', email));
+    }
+    if (!EMAIL_RE.test(email)) {
+      return res.status(400).type('html').send(forgotPage('Enter a valid email address.', '', email));
+    }
+    const found = findUserByEmail(email);
+    if (!found) {
+      noteReset(ip);
+      return res.status(404).type('html').send(forgotPage('Your email is not registered with this app.', '', email));
+    }
+    const link = req.protocol + '://' + req.get('host') + '/reset?token=' +
+      encodeURIComponent(resetToken(found.user.email, found.user.ver || 1));
+    try {
+      await sendResetEmail(found.user.email, link);
+    } catch (e) {
+      console.error('[auth] reset mail failed:', e.message);
+      return res.status(502).type('html').send(
+        forgotPage('We could not send the email right now. Please try again later.', '', email));
+    }
+    noteReset(ip);
+    res.type('html').send(
+      forgotPage('', 'Password reset link successfully sent to your email.', email));
+  });
+
+  app.get('/reset', (req, res) => {
+    const token = String((req.query && req.query.token) || '');
+    if (!resetTokenValid(token)) {
+      return res.status(400).type('html').send(
+        resetLinkPage('This reset link is invalid or has expired. Request a new one below.'));
+    }
+    res.type('html').send(resetPage(token, ''));
+  });
+
+  app.post('/reset', (req, res) => {
+    const token = String((req.body && req.body.token) || '');
+    const found = resetTokenValid(token);
+    if (!found) {
+      return res.status(400).type('html').send(
+        resetLinkPage('This reset link is invalid or has expired. Request a new one below.'));
+    }
+    const password = String((req.body && req.body.password) || '');
+    const confirm = String((req.body && req.body.confirm) || '');
+    if (password !== confirm) {
+      return res.status(400).type('html').send(resetPage(token, 'The two passwords do not match.'));
+    }
+    if (password.length < 8) {
+      return res.status(400).type('html').send(resetPage(token, 'Choose a password with at least 8 characters.'));
+    }
+    try {
+      resetPassword(found.name, password);
+    } catch (e) {
+      console.error('[auth] could not save new password:', e.message);
+      return res.status(500).type('html').send(resetPage(token, 'The password could not be saved. Please try again.'));
+    }
+    res.clearCookie(AUTH_COOKIE, { path: '/' });
+    res.redirect('/login?reset=1');
   });
 
   app.get('/logout', (req, res) => {
@@ -315,7 +591,9 @@ if (AUTH_ENABLED) {
   app.use((req, res, next) => {
     const p = req.path;
     // The platform health check and the sign-in endpoints stay public.
-    if (p === '/login' || p === '/signup' || p === '/logout' || p === '/health/browser' || p === '/favicon.ico') return next();
+    const open = p === '/login' || p === '/signup' || p === '/forgot' || p === '/reset' ||
+      p === '/logout' || p === '/health/browser' || p === '/favicon.ico';
+    if (open) return next();
     if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return next();
     if (req.method === 'GET' || req.method === 'HEAD') {
       if (p === '/' || p === '/ui-testing-agent.html') return res.redirect('/login');

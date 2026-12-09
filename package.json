@@ -8,6 +8,7 @@
     "cors": "^2.8.5",
     "express": "^4.18.2",
     "multer": "^2.2.0",
+    "nodemailer": "^10.6.5",
     "pixelmatch": "^7.2.0",
     "puppeteer": "26.0.0",
     "sharp": "^0.35.3"
