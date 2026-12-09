@@ -499,6 +499,11 @@
     button.pw-toggle svg { display: block; pointer-events: none; }
     .hosted-scan-note { display: none; }
     [data-hosted] .hosted-scan-note { display: block; }
+    .logout-link { display: none; align-self: center; margin: 0 10px 0 4px; padding: 3px 10px; font-size: 12px;
+      font-weight: 600; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 6px;
+      text-decoration: none; white-space: nowrap; }
+    .logout-link:hover { color: var(--text); border-color: var(--primary); }
+    [data-hosted] .logout-link { display: inline-block; }
   </style>
 </head>
 <body>
@@ -512,6 +517,7 @@
         <div class="current-sub" id="currentSubLabel"></div>
         <div class="sub-tab-menu" id="subTabMenu" onclick="event.stopPropagation()" onmouseenter="cancelCloseSubMenu()" onmouseleave="scheduleCloseSubMenu()"></div>
       </div>
+      <a class="logout-link" href="/logout" title="Sign out">Log out</a>
     </div>
   </div>
 
@@ -829,6 +835,19 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
+
+  <script>
+    // The hosted session can expire; treat any 401 as "sign in again".
+    (function () {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = function (...args) {
+        return originalFetch(...args).then(res => {
+          if (res.status === 401) window.location.assign('/login');
+          return res;
+        });
+      };
+    })();
+  </script>
 
   <script>
     const state = { url: '', capturedUrl: '', issues: [], fixes: new Map(), fixedIssues: new Set(), warnedIssues: new Set(), failedFixes: new Set(), currentFilter: 'all', resolvedCount: 0 };

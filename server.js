@@ -2,10 +2,122 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHostedPage, isHosted, isHostedLoginAllowed, isScanUrlAllowed, launchHostedBrowser, withHostedLogin } = require('./hosted-browser');
 
+// ─── APP LOGIN ─────────────────────────────────────────────────────────────
+// The hosted build is public, so it always requires a sign-in. Override the
+// defaults with UI_AGENT_USER / UI_AGENT_PASSWORD on the host. Local runs stay
+// open unless UI_AGENT_AUTH=1 is set.
+const AUTH_ENABLED = isHosted || process.env.UI_AGENT_AUTH === '1';
+const AUTH_USER = process.env.UI_AGENT_USER || 'admin';
+const AUTH_PASSWORD = process.env.UI_AGENT_PASSWORD || 'UiAgent@2026';
+const AUTH_COOKIE = 'uiagent_session';
+const AUTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTH_SECRET = process.env.UI_AGENT_SESSION_SECRET ||
+  crypto.createHash('sha256').update('ui-agent-session|' + AUTH_USER + '|' + AUTH_PASSWORD).digest('hex');
+
+function authToken() {
+  const payload = Buffer.from(JSON.stringify({ u: AUTH_USER, e: Date.now() + AUTH_TTL_MS })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+
+function authValid(token) {
+  if (typeof token !== 'string') return false;
+  const dot = token.lastIndexOf('.');
+  if (dot < 1) return false;
+  const payload = token.slice(0, dot);
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  const got = Buffer.from(token.slice(dot + 1));
+  const want = Buffer.from(expected);
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return false;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return data.u === AUTH_USER && typeof data.e === 'number' && data.e > Date.now();
+  } catch (e) {
+    return false;
+  }
+}
+
+function readCookie(header, name) {
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      try { return decodeURIComponent(part.slice(eq + 1).trim()); } catch (e) { return null; }
+    }
+  }
+  return null;
+}
+
+function passwordMatches(value) {
+  const got = Buffer.from(String(value || ''));
+  const want = Buffer.from(AUTH_PASSWORD);
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+// Simple brute-force guard: 8 failed tries per IP per 15 minutes.
+const loginFailures = new Map();
+function tooManyFailures(ip) {
+  const entry = loginFailures.get(ip);
+  if (!entry) return false;
+  if (Date.now() > entry.reset) { loginFailures.delete(ip); return false; }
+  return entry.count >= 8;
+}
+function noteFailure(ip) {
+  const entry = loginFailures.get(ip);
+  if (entry && Date.now() <= entry.reset) entry.count += 1;
+  else loginFailures.set(ip, { count: 1, reset: Date.now() + 15 * 60 * 1000 });
+}
+
+function loginPage(error) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in - UI/UX Testing Agent</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+    background: #E7ECEF; color: #1a1c1e; font-family: Montserrat, system-ui, -apple-system, 'Segoe UI', sans-serif; }
+  .card { width: 100%; max-width: 380px; padding: 28px 26px 24px; background: #fff; border: 1px solid #41808B;
+    border-radius: 14px; box-shadow: 0 12px 30px rgba(26, 28, 30, 0.12); }
+  .brand { margin-bottom: 6px; font-size: 15px; font-weight: 600; letter-spacing: 0.3px; }
+  .brand span { color: #7FB800; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  .sub { margin: 0 0 18px; font-size: 12.5px; color: #46707B; }
+  label { display: block; margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: #46707B; }
+  input { width: 100%; padding: 10px 12px; font-size: 14px; border: 1px solid #A6B2B9; border-radius: 8px; outline: none; }
+  input:focus { border-color: #7FB800; box-shadow: 0 0 0 3px rgba(127, 184, 0, 0.18); }
+  button { width: 100%; margin-top: 20px; padding: 11px 12px; font-size: 14px; font-weight: 600; color: #fff;
+    background: #7FB800; border: 0; border-radius: 8px; cursor: pointer; }
+  button:hover { background: #6fa400; }
+  .error { margin: 0 0 6px; padding: 9px 11px; font-size: 12.5px; color: #8a1f1f;
+    background: #fdecec; border: 1px solid #f3c2c2; border-radius: 8px; }
+</style>
+</head>
+<body>
+<form class="card" method="post" action="/login">
+  <div class="brand">UI/UX <span>Agent</span></div>
+  <h1>Sign in</h1>
+  <p class="sub">This testing agent is protected. Sign in to continue.</p>
+  ${error ? '<div class="error">' + error + '</div>' : ''}
+  <label for="username">Username</label>
+  <input id="username" name="username" type="text" autocomplete="username" required autofocus>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button type="submit">Sign in</button>
+</form>
+</body>
+</html>`;
+}
+
 const app = express();
+if (isHosted) app.set('trust proxy', 1);
 if (!isHosted) {
   app.use(cors());
   app.use(express.static(path.join(__dirname), { index: false }));
@@ -23,6 +135,53 @@ if (!isHosted) {
   });
 }
 app.use(express.json({ limit: isHosted ? '8kb' : '50mb' }));
+app.use(express.urlencoded({ extended: false, limit: '16kb' }));
+
+if (AUTH_ENABLED) {
+  app.get('/login', (req, res) => {
+    if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return res.redirect('/');
+    res.type('html').send(loginPage(''));
+  });
+
+  app.post('/login', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (tooManyFailures(ip)) {
+      return res.status(429).type('html').send(loginPage('Too many attempts. Try again in 15 minutes.'));
+    }
+    const username = String((req.body && req.body.username) || '');
+    const password = String((req.body && req.body.password) || '');
+    if (username === AUTH_USER && passwordMatches(password)) {
+      loginFailures.delete(ip);
+      res.cookie(AUTH_COOKIE, authToken(), {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: isHosted,
+        maxAge: AUTH_TTL_MS,
+        path: '/'
+      });
+      return res.redirect('/');
+    }
+    noteFailure(ip);
+    res.status(401).type('html').send(loginPage('Wrong username or password.'));
+  });
+
+  app.get('/logout', (req, res) => {
+    res.clearCookie(AUTH_COOKIE, { path: '/' });
+    res.redirect('/login');
+  });
+
+  app.use((req, res, next) => {
+    const p = req.path;
+    // The platform health check and the login endpoints stay public.
+    if (p === '/login' || p === '/logout' || p === '/health/browser' || p === '/favicon.ico') return next();
+    if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return next();
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      if (p === '/' || p === '/ui-testing-agent.html') return res.redirect('/login');
+      return res.status(401).type('text/plain').send('Login required');
+    }
+    return res.status(401).json({ error: 'Login required' });
+  });
+}
 
 if (isHosted) {
   // Keep the public deployment from being used as a generic proxy: only plain
