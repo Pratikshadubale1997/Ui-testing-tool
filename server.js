@@ -6,20 +6,61 @@ const crypto = require('crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHostedPage, isHosted, isHostedLoginAllowed, isScanUrlAllowed, launchHostedBrowser, withHostedLogin } = require('./hosted-browser');
 
-// ─── APP LOGIN ─────────────────────────────────────────────────────────────
-// The hosted build is public, so it always requires a sign-in. Override the
-// defaults with UI_AGENT_USER / UI_AGENT_PASSWORD on the host. Local runs stay
-// open unless UI_AGENT_AUTH=1 is set.
+// ─── APP ACCOUNTS ──────────────────────────────────────────────────────────
+// The hosted build is public, so it always requires a sign-in. Accounts live in
+// a small JSON file with salted scrypt password hashes. The file also keeps the
+// session-signing secret, so people stay signed in across restarts. On a host
+// like Railway, mount a volume and point UI_AGENT_USERS_FILE at it (for example
+// /data/users.json) so accounts survive redeploys. Local runs stay open unless
+// UI_AGENT_AUTH=1 is set.
 const AUTH_ENABLED = isHosted || process.env.UI_AGENT_AUTH === '1';
-const AUTH_USER = process.env.UI_AGENT_USER || 'admin';
-const AUTH_PASSWORD = process.env.UI_AGENT_PASSWORD || 'UiAgent@2026';
 const AUTH_COOKIE = 'uiagent_session';
 const AUTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const AUTH_SECRET = process.env.UI_AGENT_SESSION_SECRET ||
-  crypto.createHash('sha256').update('ui-agent-session|' + AUTH_USER + '|' + AUTH_PASSWORD).digest('hex');
+const AUTH_USER = process.env.UI_AGENT_USER || 'admin';
+const AUTH_PASSWORD = process.env.UI_AGENT_PASSWORD || 'UiAgent@2026';
+const USERS_FILE = process.env.UI_AGENT_USERS_FILE || path.join(__dirname, 'users.json');
 
-function authToken() {
-  const payload = Buffer.from(JSON.stringify({ u: AUTH_USER, e: Date.now() + AUTH_TTL_MS })).toString('base64url');
+function hashPassword(password, salt) {
+  return crypto.scryptSync(String(password), salt, 64).toString('hex');
+}
+
+function readUsers() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
+      return { users: parsed.users, secret: typeof parsed.secret === 'string' ? parsed.secret : '' };
+    }
+  } catch (e) { /* first run, or the file is unreadable */ }
+  return { users: {}, secret: '' };
+}
+
+function writeUsers(db) {
+  try { fs.mkdirSync(path.dirname(USERS_FILE), { recursive: true }); } catch (e) { /* exists */ }
+  const tmp = USERS_FILE + '.tmp';
+  fs.writeFileSync(tmp, Buffer.from(JSON.stringify(db, null, 2), 'utf8'), { mode: 0o600 });
+  fs.renameSync(tmp, USERS_FILE);
+}
+
+const userDb = readUsers();
+(function seedDefaults() {
+  let changed = false;
+  if (!userDb.secret) { userDb.secret = crypto.randomBytes(32).toString('hex'); changed = true; }
+  if (!userDb.users[AUTH_USER]) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    userDb.users[AUTH_USER] = { salt, hash: hashPassword(AUTH_PASSWORD, salt), created: Date.now() };
+    changed = true;
+  }
+  if (changed) {
+    try { writeUsers(userDb); } catch (e) { console.error('Could not create users file:', e.message); }
+  }
+})();
+
+// UI_AGENT_SESSION_SECRET pins the signing key. Otherwise it comes from the
+// users file, so sessions survive restarts as long as that file persists.
+const AUTH_SECRET = process.env.UI_AGENT_SESSION_SECRET || userDb.secret;
+
+function authToken(username) {
+  const payload = Buffer.from(JSON.stringify({ u: username, e: Date.now() + AUTH_TTL_MS })).toString('base64url');
   const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
   return payload + '.' + sig;
 }
@@ -35,7 +76,7 @@ function authValid(token) {
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return false;
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    return data.u === AUTH_USER && typeof data.e === 'number' && data.e > Date.now();
+    return typeof data.e === 'number' && data.e > Date.now() && !!userDb.users[data.u];
   } catch (e) {
     return false;
   }
@@ -53,10 +94,35 @@ function readCookie(header, name) {
   return null;
 }
 
-function passwordMatches(value) {
-  const got = Buffer.from(String(value || ''));
-  const want = Buffer.from(AUTH_PASSWORD);
+const USERNAME_RE = /^[A-Za-z0-9._-]{3,32}$/;
+
+function verifyLogin(username, password) {
+  const user = userDb.users[username];
+  // Hash even for unknown users so both paths take the same time.
+  const salt = user ? user.salt : 'missing-user-salt';
+  const got = Buffer.from(hashPassword(password, salt), 'hex');
+  if (!user) return false;
+  const want = Buffer.from(user.hash, 'hex');
   return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+function createAccount(username, password) {
+  if (!USERNAME_RE.test(username)) {
+    return 'Use 3-32 letters, numbers, dots, dashes or underscores for the username.';
+  }
+  if (String(password).length < 8) return 'Choose a password with at least 8 characters.';
+  if (userDb.users[username]) return 'That username is already taken.';
+  if (Object.keys(userDb.users).length >= 500) return 'This deployment has reached its account limit.';
+  const salt = crypto.randomBytes(16).toString('hex');
+  userDb.users[username] = { salt, hash: hashPassword(password, salt), created: Date.now() };
+  try {
+    writeUsers(userDb);
+  } catch (e) {
+    delete userDb.users[username];
+    console.error('Could not save new account:', e.message);
+    return 'The account could not be saved. Please try again.';
+  }
+  return null;
 }
 
 // Simple brute-force guard: 8 failed tries per IP per 15 minutes.
@@ -73,13 +139,18 @@ function noteFailure(ip) {
   else loginFailures.set(ip, { count: 1, reset: Date.now() + 15 * 60 * 1000 });
 }
 
-function loginPage(error) {
+function escapeHtml(value) {
+  return String(value || '').replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function authPage({ title, heading, sub, action, error, fields, footer }) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in - UI/UX Testing Agent</title>
+<title>${escapeHtml(title)} - UI/UX Testing Agent</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
@@ -98,22 +169,56 @@ function loginPage(error) {
   button:hover { background: #6fa400; }
   .error { margin: 0 0 6px; padding: 9px 11px; font-size: 12.5px; color: #8a1f1f;
     background: #fdecec; border: 1px solid #f3c2c2; border-radius: 8px; }
+  .alt { margin: 16px 0 0; font-size: 12.5px; text-align: center; color: #46707B; }
+  .alt a { color: #41808B; font-weight: 600; text-decoration: none; }
+  .alt a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
-<form class="card" method="post" action="/login">
+<form class="card" method="post" action="${action}">
   <div class="brand">UI/UX <span>Agent</span></div>
-  <h1>Sign in</h1>
-  <p class="sub">This testing agent is protected. Sign in to continue.</p>
-  ${error ? '<div class="error">' + error + '</div>' : ''}
-  <label for="username">Username</label>
-  <input id="username" name="username" type="text" autocomplete="username" required autofocus>
-  <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="current-password" required>
-  <button type="submit">Sign in</button>
+  <h1>${escapeHtml(heading)}</h1>
+  <p class="sub">${escapeHtml(sub)}</p>
+  ${error ? '<div class="error">' + escapeHtml(error) + '</div>' : ''}${fields}
+  <button type="submit">${escapeHtml(heading)}</button>
+  <p class="alt">${footer}</p>
 </form>
 </body>
 </html>`;
+}
+
+function loginPage(error, username) {
+  return authPage({
+    title: 'Sign in',
+    heading: 'Sign in',
+    sub: 'This testing agent is protected. Sign in to continue.',
+    action: '/login',
+    error,
+    fields: `
+  <label for="username">Username</label>
+  <input id="username" name="username" type="text" value="${escapeHtml(username)}" autocomplete="username" required autofocus>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>`,
+    footer: 'New here? <a href="/signup">Create an account</a>'
+  });
+}
+
+function signupPage(error, username) {
+  return authPage({
+    title: 'Create account',
+    heading: 'Create account',
+    sub: 'Sign up once, then stay signed in on this device for 7 days.',
+    action: '/signup',
+    error,
+    fields: `
+  <label for="username">Username</label>
+  <input id="username" name="username" type="text" value="${escapeHtml(username)}" autocomplete="username" minlength="3" maxlength="32" required autofocus>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+  <label for="confirm">Confirm password</label>
+  <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required>`,
+    footer: 'Already have an account? <a href="/login">Sign in</a>'
+  });
 }
 
 const app = express();
@@ -138,6 +243,26 @@ app.use(express.json({ limit: isHosted ? '8kb' : '50mb' }));
 app.use(express.urlencoded({ extended: false, limit: '16kb' }));
 
 if (AUTH_ENABLED) {
+  // Sign-up guard: at most 5 new accounts per IP per hour.
+  const signupUses = new Map();
+  function signupBlocked(ip) {
+    const entry = signupUses.get(ip);
+    if (!entry) return false;
+    if (Date.now() > entry.reset) { signupUses.delete(ip); return false; }
+    return entry.count >= 5;
+  }
+  function noteSignup(ip) {
+    const entry = signupUses.get(ip);
+    if (entry && Date.now() <= entry.reset) entry.count += 1;
+    else signupUses.set(ip, { count: 1, reset: Date.now() + 60 * 60 * 1000 });
+  }
+
+  const sessionCookie = { httpOnly: true, sameSite: 'lax', secure: isHosted, maxAge: AUTH_TTL_MS, path: '/' };
+  const startSession = (res, username) => {
+    res.cookie(AUTH_COOKIE, authToken(username), sessionCookie);
+    return res.redirect('/');
+  };
+
   app.get('/login', (req, res) => {
     if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return res.redirect('/');
     res.type('html').send(loginPage(''));
@@ -148,21 +273,38 @@ if (AUTH_ENABLED) {
     if (tooManyFailures(ip)) {
       return res.status(429).type('html').send(loginPage('Too many attempts. Try again in 15 minutes.'));
     }
-    const username = String((req.body && req.body.username) || '');
+    const username = String((req.body && req.body.username) || '').trim();
     const password = String((req.body && req.body.password) || '');
-    if (username === AUTH_USER && passwordMatches(password)) {
+    if (verifyLogin(username, password)) {
       loginFailures.delete(ip);
-      res.cookie(AUTH_COOKIE, authToken(), {
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: isHosted,
-        maxAge: AUTH_TTL_MS,
-        path: '/'
-      });
-      return res.redirect('/');
+      return startSession(res, username);
     }
     noteFailure(ip);
-    res.status(401).type('html').send(loginPage('Wrong username or password.'));
+    res.status(401).type('html').send(loginPage('Wrong username or password.', username));
+  });
+
+  app.get('/signup', (req, res) => {
+    if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return res.redirect('/');
+    res.type('html').send(signupPage(''));
+  });
+
+  app.post('/signup', (req, res) => {
+    const ip = req.ip || 'unknown';
+    const username = String((req.body && req.body.username) || '').trim();
+    const password = String((req.body && req.body.password) || '');
+    const confirm = String((req.body && req.body.confirm) || '');
+    if (signupBlocked(ip)) {
+      return res.status(429).type('html').send(signupPage('Too many accounts from this network. Try again later.', username));
+    }
+    if (password !== confirm) {
+      return res.status(400).type('html').send(signupPage('The two passwords do not match.', username));
+    }
+    const problem = createAccount(username, password);
+    if (problem) {
+      return res.status(400).type('html').send(signupPage(problem, username));
+    }
+    noteSignup(ip);
+    startSession(res, username);
   });
 
   app.get('/logout', (req, res) => {
@@ -172,8 +314,8 @@ if (AUTH_ENABLED) {
 
   app.use((req, res, next) => {
     const p = req.path;
-    // The platform health check and the login endpoints stay public.
-    if (p === '/login' || p === '/logout' || p === '/health/browser' || p === '/favicon.ico') return next();
+    // The platform health check and the sign-in endpoints stay public.
+    if (p === '/login' || p === '/signup' || p === '/logout' || p === '/health/browser' || p === '/favicon.ico') return next();
     if (authValid(readCookie(req.headers.cookie, AUTH_COOKIE))) return next();
     if (req.method === 'GET' || req.method === 'HEAD') {
       if (p === '/' || p === '/ui-testing-agent.html') return res.redirect('/login');

@@ -40,3 +40,8 @@ dismissed-issues.json
 
 # Per-project state (dismissed issues, logs, fix history)
 data/
+
+# Local account store (contains password hashes)
+users.json
+users.json.tmp
+
