@@ -390,6 +390,65 @@ async function restoreFixedSidebar(page) {
   } catch (e) {}
 }
 
+async function screenshotTrimmed(page, { fullPage = false } = {}) {
+  if (page.isClosed()) return null;
+  try {
+    const metrics = await page.evaluate(() => {
+      const body = document.body;
+      const doc = document.documentElement;
+      const scrollH = Math.max(doc.scrollHeight || 0, body ? body.scrollHeight || 0 : 0, window.innerHeight || 0);
+      let bottom = 0;
+      const nodes = Array.from(document.querySelectorAll('body *'));
+      for (const el of nodes) {
+        const r = el.getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0) continue;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        if (Number(style.opacity) === 0) continue;
+        const b = r.bottom + window.scrollY;
+        const t = r.top + window.scrollY;
+        // ignore elements far outside normal flow
+        if (b < -50) continue;
+        if (t > scrollH + 200) continue;
+        if (b > bottom) bottom = b;
+      }
+      // Where the real content ends (plus a small breathing gap). Do NOT clamp
+      // this to the viewport: a tall viewport on a short page is exactly the
+      // blank bottom strip we want to cut off.
+      const contentBottom = bottom > 0 ? bottom + 16 : (window.innerHeight || 0);
+      return {
+        contentBottom,
+        scrollH,
+        width: Math.max(doc.clientWidth || 0, body ? body.clientWidth || 0 : 0, window.innerWidth || 0)
+      };
+    });
+    if (metrics && metrics.contentBottom > 0) {
+      const vp = page.viewport() || { width: 1366, height: 768 };
+      const width = Math.max(1, Math.floor(vp.width || metrics.width || 1366));
+      // Only clip when there is obvious blank bottom.
+      const fullH = Math.max(metrics.scrollH, windowInnerHeightSafe(vp.height));
+      const targetH = Math.max(1, Math.ceil(Math.min(metrics.contentBottom, 12000)));
+      if (targetH < fullH - 120) {
+        return await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width, height: targetH } });
+      }
+      if (!fullPage) {
+        // viewport screenshot: also clip if viewport is much taller than content
+        const vh = Math.max(1, Math.floor(vp.height || targetH));
+        if (targetH < vh - 80) {
+          return await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width, height: targetH } });
+        }
+      }
+    }
+  } catch (e) {
+    // fall through to normal screenshot
+  }
+  return await page.screenshot({ type: 'png', fullPage });
+}
+
+function windowInnerHeightSafe(vh) {
+  return Math.max(1, Math.floor(Number(vh) || 768));
+}
+
 // Takes a full-page screenshot without ever breaking the scan: retries once
 // after a navigation, then falls back to a viewport screenshot.
 async function captureFullPage(page) {
@@ -480,7 +539,7 @@ async function captureFullPage(page) {
     }
     if (usedTallCapture) {
       try {
-        return await page.screenshot({ type: 'png' });
+        return await screenshotTrimmed(page, { fullPage: false });
       } catch (e) {
         console.log(`  [WARN] tall-viewport capture failed: ${e.message}`);
       }
@@ -498,7 +557,7 @@ async function captureFullPage(page) {
       await expandScrollableContent(page);
       await stretchFixedSidebar(page);
       try {
-        return await page.screenshot({ type: 'png', fullPage: true });
+        return await screenshotTrimmed(page, { fullPage: true });
       } finally {
         await restoreFixedSidebar(page);
         await restoreScrollableContent(page);
@@ -811,6 +870,11 @@ const ANALYSIS_SCRIPT = `
   const issues = [];
   let issueId = 0;
 
+  function isTextLeaf(el) {
+    if (!el || el.nodeType !== 1 || el.children.length > 0) return false;
+    return /^(p|span|a|h[1-6]|li|label|button|td|th|strong|em|small|b|i|u|code|blockquote|figcaption|dt|dd)$/i.test(el.tagName);
+  }
+
   function getUniqueSelector(el) {
     if (!el) return 'unknown';
     if (el.id) return '#' + el.id;
@@ -881,6 +945,7 @@ const ANALYSIS_SCRIPT = `
 
   function addIssue(ruleId, name, severity, category, el, detail, suggestion, fixCss, context) {
     let bbox = null;
+    let globalScope = false;
     try {
       // Page-relative coords so the box lines up with the full-page screenshot.
       // If the element itself has no size (hidden/not rendered), fall back to the
@@ -891,13 +956,34 @@ const ANALYSIS_SCRIPT = `
         node = node.parentElement;
         r = node ? node.getBoundingClientRect() : r;
       }
-      if (r.width >= 1 && r.height >= 1) {
-        bbox = {
-          x: r.x + window.scrollX,
-          y: r.y + window.scrollY,
-          width: r.width,
-          height: r.height,
-        };
+      if (el === document.body || el === document.documentElement) {
+        // A page-wide rule (missing nav, focus outline, etc.) has no single spot.
+        globalScope = true;
+      } else if (r.width >= 1 && r.height >= 1) {
+        const docW = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
+        const docH = Math.max(document.documentElement.scrollHeight || 0, window.innerHeight || 0);
+        if (r.width >= docW * 0.98 && r.height >= docH * 0.6) {
+          // A giant wrapper box is not an exact issue area either.
+          globalScope = true;
+        } else {
+          // Text problems (contrast, size, contrast of a paragraph) should
+          // highlight the words themselves, not the full-width block.
+          let rect = r;
+          try {
+            if (node === el && isTextLeaf(el)) {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              const tr = range.getBoundingClientRect();
+              if (tr && tr.width >= 1 && tr.height >= 1) rect = tr;
+            }
+          } catch (e3) {}
+          bbox = {
+            x: rect.x + window.scrollX,
+            y: rect.y + window.scrollY,
+            width: rect.width,
+            height: rect.height,
+          };
+        }
       }
     } catch (e) {}
     let elText = '';
@@ -915,6 +1001,7 @@ const ANALYSIS_SCRIPT = `
       context,
       elText,
       bbox,
+      global: globalScope,
     });
   }
 
@@ -1359,7 +1446,7 @@ function filterValidIssues(issues, dedupeTitles = true) {
   // and subjective rules that are not real defects.
   const valid = issues.filter(i =>
     i && i.name && i.detail &&
-    i.bbox && i.bbox.width >= 1 && i.bbox.height >= 1 &&
+    ((i.bbox && i.bbox.width >= 1 && i.bbox.height >= 1) || i.global === true) &&
     !isTrivialDiff(i.detail) &&
     !LOW_VALUE_RULES.has(i.ruleId) &&
     // The developer-only toolbar is not part of the user-facing app.

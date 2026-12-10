@@ -32,6 +32,11 @@
     return path.join(' > ');
   }
 
+  function isTextLeaf(el) {
+    if (!el || el.nodeType !== 1 || el.children.length > 0) return false;
+    return /^(p|span|a|h[1-6]|li|label|button|td|th|strong|em|small|b|i|u|code|blockquote|figcaption|dt|dd)$/i.test(el.tagName);
+  }
+
   function getBBox(el) {
     try {
       let node = el;
@@ -41,6 +46,15 @@
         r = node ? node.getBoundingClientRect() : r;
       }
       if (r.width >= 1 && r.height >= 1) {
+        // Text problems highlight the words themselves, not the full block.
+        if (node === el && isTextLeaf(el)) {
+          try {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const tr = range.getBoundingClientRect();
+            if (tr && tr.width >= 1 && tr.height >= 1) r = tr;
+          } catch (e2) {}
+        }
         return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
       }
     } catch (e) {}
@@ -56,6 +70,18 @@
 
   function addIssue(ruleId, name, severity, category, el, detail, suggestion, fixCss) {
     let bbox = getBBox(el);
+    let globalScope = false;
+    if (el === document.body || el === document.documentElement) {
+      bbox = null;
+      globalScope = true;
+    } else if (bbox) {
+      const docW = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
+      const docH = Math.max(document.documentElement.scrollHeight || 0, window.innerHeight || 0);
+      if (bbox.width >= docW * 0.98 && bbox.height >= docH * 0.6) {
+        bbox = null;
+        globalScope = true;
+      }
+    }
     let elText = '';
     try { elText = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60); } catch (e) {}
     issues.push({
@@ -64,6 +90,7 @@
       selector: getUniqueSelector(el),
       detail, recommendation: suggestion,
       fixCss: fixCss || '', elText, bbox,
+      global: globalScope,
     });
   }
 
