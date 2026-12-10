@@ -203,16 +203,70 @@ function resetPassword(username, password) {
 }
 
 // Mail providers: Resend over HTTPS (no dependency) or SMTP via nodemailer.
-// Without either, the reset link is only written to the server log.
+// Without either, the reset link is shown on screen and written to the log.
+function mailConfigured() {
+  return !!(process.env.RESEND_API_KEY || process.env.UI_AGENT_SMTP_URL);
+}
+
+function resetEmailHtml(link) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reset your UI/UX Agent password</title>
+</head>
+<body style="margin:0;padding:0;background:#E7ECEF;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#E7ECEF;padding:32px 16px;">
+<tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #41808B;border-radius:14px;">
+<tr><td style="padding:28px 32px 0;">
+  <div style="font-family:Montserrat,Arial,sans-serif;font-size:16px;font-weight:700;color:#1a1c1e;">UI/UX <span style="color:#7FB800;">Agent</span></div>
+  <h1 style="margin:18px 0 8px;font-family:Montserrat,Arial,sans-serif;font-size:22px;line-height:1.3;color:#1a1c1e;">Reset your password</h1>
+  <p style="margin:0;font-family:Montserrat,Arial,sans-serif;font-size:14px;line-height:1.6;color:#46707B;">
+    We received a request to reset your password. Click the button below and choose a new password.
+  </p>
+</td></tr>
+<tr><td style="padding:20px 32px 6px;">
+  <table role="presentation" cellpadding="0" cellspacing="0"><tr>
+    <td style="border-radius:8px;background:#7FB800;">
+      <a href="${link}" target="_blank" rel="noopener"
+         style="display:inline-block;padding:13px 26px;font-family:Montserrat,Arial,sans-serif;
+                font-size:14px;font-weight:700;color:#ffffff;text-decoration:none;border-radius:8px;">
+        Reset password
+      </a>
+    </td>
+  </tr></table>
+</td></tr>
+<tr><td style="padding:10px 32px 0;">
+  <p style="margin:0 0 10px;font-family:Montserrat,Arial,sans-serif;font-size:12.5px;line-height:1.6;color:#6b7f86;">
+    This link expires in 1 hour and can be used only once.
+  </p>
+  <p style="margin:0;font-family:Montserrat,Arial,sans-serif;font-size:12px;line-height:1.6;color:#6b7f86;">
+    If the button does not work, copy this address into your browser:<br>
+    <a href="${link}" style="color:#41808B;word-break:break-all;">${link}</a>
+  </p>
+</td></tr>
+<tr><td style="padding:22px 32px 26px;">
+  <hr style="border:0;border-top:1px solid #E7ECEF;margin:0 0 14px;">
+  <p style="margin:0;font-family:Montserrat,Arial,sans-serif;font-size:11.5px;line-height:1.6;color:#8a979c;">
+    If you did not ask to reset your password, you can safely ignore this email. Your password will stay the same.
+  </p>
+</td></tr>
+</table>
+<p style="margin:16px 0 0;font-family:Montserrat,Arial,sans-serif;font-size:11px;color:#8a979c;">Sent by UI/UX Testing Agent</p>
+</td></tr>
+</table>
+</body>
+</html>`;
+}
+
 async function sendResetEmail(to, link) {
   const from = process.env.UI_AGENT_MAIL_FROM || 'UI/UX Agent <onboarding@resend.dev>';
   const subject = 'Reset your UI/UX Agent password';
   const text = 'Use this link to reset your password. It expires in one hour:\n\n' + link +
     '\n\nIf you did not ask for this, you can ignore this email.';
-  const html = '<p>Use the button below to reset your password. The link expires in one hour.</p>' +
-    '<p><a href="' + link + '" style="display:inline-block;padding:10px 16px;background:#7FB800;color:#fff;' +
-    'border-radius:8px;text-decoration:none;font-family:sans-serif">Reset password</a></p>' +
-    '<p style="font-family:sans-serif;color:#46707B;font-size:13px">If you did not ask for this, you can ignore this email.</p>';
+  const html = resetEmailHtml(link);
 
   if (process.env.RESEND_API_KEY) {
     const r = await fetch('https://api.resend.com/emails', {
@@ -257,7 +311,7 @@ function escapeHtml(value) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function authPage({ title, heading, sub, action, error, notice, fields, footer, script }) {
+function authPage({ title, heading, sub, action, error, notice, fields, footer, script, afterSubmit }) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -297,6 +351,10 @@ function authPage({ title, heading, sub, action, error, notice, fields, footer, 
   .alt { margin: 16px 0 0; font-size: 12.5px; text-align: center; color: #46707B; }
   .alt a { color: #41808B; font-weight: 600; text-decoration: none; }
   .alt a:hover { text-decoration: underline; }
+  .btn-link { display: block; margin-top: 14px; padding: 11px 12px; font-size: 14px; font-weight: 600;
+    color: #fff; background: #7FB800; border-radius: 8px; text-align: center; text-decoration: none; }
+  .btn-link:hover { background: #6fa400; }
+  .hint { margin: 10px 0 0; font-size: 11.5px; line-height: 1.5; text-align: center; color: #6b7f86; }
 </style>
 </head>
 <body>
@@ -306,6 +364,7 @@ function authPage({ title, heading, sub, action, error, notice, fields, footer, 
   <p class="sub">${escapeHtml(sub)}</p>
   ${error ? '<div class="error" role="alert">' + escapeHtml(error) + '</div>' : ''}${notice ? '<div class="notice" role="status">' + escapeHtml(notice) + '</div>' : ''}${fields}
   <button type="submit">${escapeHtml(heading)}</button>
+  ${afterSubmit || ''}
   <p class="alt">${footer}</p>
 </form>
 <script>
@@ -371,7 +430,7 @@ function signupPage(error, values) {
   });
 }
 
-function forgotPage(error, notice, email) {
+function forgotPage(error, notice, email, resetLink) {
   return authPage({
     title: 'Forgot password',
     heading: 'Forgot password',
@@ -382,6 +441,11 @@ function forgotPage(error, notice, email) {
     fields: `
   <label for="email">Email</label>
   <input id="email" name="email" type="email" value="${escapeHtml(email)}" autocomplete="email" required autofocus>`,
+    afterSubmit: resetLink
+      ? '<a class="btn-link" href="' + escapeHtml(resetLink) + '">Open reset page</a>' +
+        '<p class="hint">Email delivery is not configured on this deployment yet, so the reset button is shown here. ' +
+        'Set RESEND_API_KEY or UI_AGENT_SMTP_URL to receive it by mail.</p>'
+      : '',
     footer: 'Remembered it? <a href="/login">Back to sign in</a>',
     script: error ? 'alert(' + JSON.stringify(error) + ');' : ''
   });
@@ -537,16 +601,19 @@ if (AUTH_ENABLED) {
     }
     const link = req.protocol + '://' + req.get('host') + '/reset?token=' +
       encodeURIComponent(resetToken(found.user.email, found.user.ver || 1));
+    let delivered = false;
     try {
-      await sendResetEmail(found.user.email, link);
+      delivered = await sendResetEmail(found.user.email, link);
     } catch (e) {
       console.error('[auth] reset mail failed:', e.message);
       return res.status(502).type('html').send(
         forgotPage('We could not send the email right now. Please try again later.', '', email));
     }
     noteReset(ip);
-    res.type('html').send(
-      forgotPage('', 'Password reset link successfully sent to your email.', email));
+    const message = delivered
+      ? 'Password reset link successfully sent to your email.'
+      : 'Password reset link successfully generated. Use the button below to continue.';
+    res.type('html').send(forgotPage('', message, email, delivered ? '' : link));
   });
 
   app.get('/reset', (req, res) => {
