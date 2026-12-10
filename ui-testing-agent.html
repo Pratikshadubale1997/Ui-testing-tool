@@ -342,15 +342,40 @@
     @keyframes spin { to { transform: translate(-50%, -50%) rotate(360deg); } }
     .pv-highlight {
       position: absolute;
-      border: 3px solid var(--danger);
-      background: rgba(244, 96, 54, 0.22);
-      box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.35), 0 0 0 1px #fff inset;
+      border: 2px solid #ff2d2d;
+      background: rgba(255, 45, 45, 0.14);
+      box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.34), 0 0 0 1px #fff inset;
       outline: 1px solid #fff;
-      border-radius: 3px;
+      border-radius: 4px;
       pointer-events: none;
       display: none;
       z-index: 3;
-      transition: all 0.15s;
+      transition: left 0.12s, top 0.12s, width 0.12s, height 0.12s;
+    }
+    .pv-highlight::after {
+      content: attr(data-label);
+      position: absolute;
+      left: -2px;
+      bottom: calc(100% + 6px);
+      max-width: 280px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.3;
+      color: #fff;
+      background: #d92b2b;
+      border-radius: 5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+    }
+    .pv-highlight:not([data-label])::after { display: none; }
+    .pv-highlight.show { display: block; animation: hl-pulse 1.3s ease-out 2; }
+    @keyframes hl-pulse {
+      0% { box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.34), 0 0 0 1px #fff inset, 0 0 0 0 rgba(255, 45, 45, 0.55); }
+      70% { box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.34), 0 0 0 1px #fff inset, 0 0 0 10px rgba(255, 45, 45, 0); }
+      100% { box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.34), 0 0 0 1px #fff inset, 0 0 0 0 rgba(255, 45, 45, 0); }
     }
 
     /* Flow Test Log */
@@ -1086,6 +1111,15 @@
     }
     function setStatus(text, type = 'idle') { statusText.textContent = text; statusDot.className = 'status-dot ' + type; }
     function setProgress(pct) { progressFill.style.width = pct + '%'; }
+    // Page-wide issues have no single element to point at; say so instead of
+    // drawing a box over the whole screenshot.
+    function noSpotToast(issue) {
+      if (issue && issue.global) {
+        showToast('This issue affects the whole page, so there is no single spot to highlight.', 'info');
+      } else {
+        showToast('No spot to highlight for "' + ((issue && issue.name) || 'this issue') + '".', 'info');
+      }
+    }
 
     // ΓöÇΓöÇΓöÇ API CALLS ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
     async function analyzeUrl(url) {
@@ -1288,7 +1322,9 @@
             (short.fix ? '<div class="issue-fix"><b>Fix:</b> ' + escapeHtml(short.fix) + '</div>' : '') +
             '<div class="issue-category">' +
             (issue.context ? '<span style="color:var(--primary);font-weight:600;">Card: ' + escapeHtml(issue.context) + '</span>' : '') +
-            '<span>' + escapeHtml(issue.category) + '</span><span>' + escapeHtml(issue.selector) + '</span></div>' +
+            (issue.global ? '<span>Whole page</span>' : '') +
+            '<span>' + escapeHtml(issue.category) + '</span>' +
+            '<span title="' + escapeHtml(issue.selector || '') + '">Element: ' + escapeHtml(friendlyElementName(issue.selector)) + '</span></div>' +
             '<div class="issue-actions">';
           if (isFixed) {
             html += '<button class="btn-fix" onclick="deleteIssue(\'' + issue.id + '\')">Delete from list</button>';
@@ -1322,41 +1358,18 @@
 
       const issue = state.issues.find(i => i.id === issueId);
       const bbox = issue && issue.bbox;
-      if (!issue || !bbox || !pvImg.classList.contains('show') || pvImg.naturalWidth === 0) {
+      if (!issue) return;
+      if (!bbox) {
         pvHighlight.classList.remove('show');
-        if (issue) showToast('No coordinates available for "' + issue.name + '"', 'info');
+        noSpotToast(issue);
         return;
       }
-
-      const wrapRect = previewWrap.getBoundingClientRect();
-      const imgRect = pvImg.getBoundingClientRect();
-      const scaleX = pvImg.clientWidth / pvImg.naturalWidth;
-      const scaleY = pvImg.clientHeight / pvImg.naturalHeight;
-
-      const imgLeft = imgRect.left - wrapRect.left + previewWrap.scrollLeft + pvImg.clientLeft;
-      const imgTop = imgRect.top - wrapRect.top + previewWrap.scrollTop + pvImg.clientTop;
-      const x = imgLeft + bbox.x * scaleX;
-      const y = imgTop + bbox.y * scaleY;
-      const w = bbox.width * scaleX;
-      const h = bbox.height * scaleY;
-
-      const offImg = w <= 1 || h <= 1 ||
-        x + w < imgLeft || x > imgLeft + imgRect.width ||
-        y + h < imgTop || y > imgTop + imgRect.height;
-      if (offImg) {
+      if (!pvImg.classList.contains('show') || pvImg.naturalWidth === 0) {
         pvHighlight.classList.remove('show');
-        showToast('Element is not visible in the screenshot', 'info');
+        showToast('The screenshot is still loading.', 'info');
         return;
       }
-
-      pvHighlight.style.left = x + 'px';
-      pvHighlight.style.top = y + 'px';
-      pvHighlight.style.width = w + 'px';
-      pvHighlight.style.height = h + 'px';
-      pvHighlight.classList.add('show');
-      if (y < previewWrap.scrollTop || y + h > previewWrap.scrollTop + previewWrap.clientHeight) {
-        previewWrap.scrollTop = Math.max(0, y - 20);
-      }
+      highlightOnPanel(previewWrap, pvImg, pvHighlight, bbox, issueLabel(issue));
     }
 
     // Human-readable location from a page URL. Hash routes are turned into a
@@ -1475,6 +1488,40 @@
         detail: clip(m[1], 92),
         fix: clip(m[2], 92)
       };
+    }
+
+    // Turn a raw CSS selector into a short, plain element name for the card.
+    function friendlyElementName(selector) {
+      const s = String(selector || '').trim();
+      if (!s) return 'Element';
+      // Use the LAST segment: "html > body > div > p" means the <p>.
+      const parts = s.split('>').map(x => x.trim()).filter(Boolean);
+      const last = parts.length ? parts[parts.length - 1] : s;
+      const id = (last.match(/#([A-Za-z0-9_-]+)/) || [])[1];
+      if (id) return '#' + id;
+      const tag = (last.match(/^[a-zA-Z][a-zA-Z0-9-]*/) || [])[0];
+      if (!tag) return 'Element';
+      const names = {
+        html: 'whole page', body: 'whole page', img: 'image', a: 'link',
+        button: 'button', p: 'text', span: 'text', label: 'label',
+        h1: 'heading', h2: 'heading', h3: 'heading', h4: 'heading', h5: 'heading', h6: 'heading',
+        input: 'input box', textarea: 'text box', select: 'dropdown',
+        li: 'list item', ul: 'list', ol: 'list', table: 'table',
+        td: 'table cell', th: 'table header', div: 'block', section: 'section',
+        nav: 'menu', header: 'header', footer: 'footer', svg: 'icon', form: 'form'
+      };
+      return names[tag.toLowerCase()] || tag.toLowerCase();
+    }
+
+    // Short, human label for the red marker above a highlighted area.
+    function issueLabel(issue) {
+      if (!issue) return '';
+      if (issue.global) return 'Whole page';
+      try {
+        return shortIssue(issue, issue.page || issue.url || '').title;
+      } catch (e) {
+        return issue.name || '';
+      }
     }
 
     function helpSuggestion(issue) {
@@ -2497,7 +2544,7 @@
       // unrelated element of the agent UI. Only use the bbox captured server-side
       // against that page's screenshot.
       if (!bbox) {
-        showToast('No coordinates available for "' + issue.name + '"', 'info');
+        noSpotToast(issue);
         return;
       }
 
@@ -2506,12 +2553,12 @@
         const wrap = $('compPreviewWrap');
         const pvImg = $('compPvImg');
         const hl = $('compPvHighlight');
-        if (pvImg && pvImg.naturalWidth > 0) highlightOnPanel(wrap, pvImg, hl, bbox);
+        if (pvImg && pvImg.naturalWidth > 0) highlightOnPanel(wrap, pvImg, hl, bbox, issueLabel(issue));
       } else if (idx === 1) {
         const wrap = $('compPreviewWrap2');
         const pvImg = $('compPvImg2');
         const hl = $('compPvHighlight2');
-        if (pvImg && pvImg.naturalWidth > 0) highlightOnPanel(wrap, pvImg, hl, bbox);
+        if (pvImg && pvImg.naturalWidth > 0) highlightOnPanel(wrap, pvImg, hl, bbox, issueLabel(issue));
       } else {
         showToast('No screenshot available for this page', 'info');
       }
@@ -2826,7 +2873,7 @@
         return;
       }
 
-      highlightOnPanel(wrap, pvImg, hl, bbox);
+      highlightOnPanel(wrap, pvImg, hl, bbox, issueLabel(issue));
 
       const pvImg2 = $('ssPv2Img');
       const hl2 = $('ssPv2Highlight');
@@ -3180,7 +3227,9 @@
       if (short.fix) html += '<div class="issue-fix"><b>Fix:</b> ' + escapeHtml(short.fix) + '</div>';
       html += '<div class="issue-category">' +
         (issue.context ? '<span style="color:var(--primary);font-weight:600;">Card: ' + escapeHtml(issue.context) + '</span>' : '') +
-        '<span>' + escapeHtml(issue.category || '') + '</span><span>' + escapeHtml(issue.selector) + '</span></div>';
+        (issue.global ? '<span>Whole page</span>' : '') +
+        '<span>' + escapeHtml(issue.category || '') + '</span>' +
+        '<span title="' + escapeHtml(issue.selector || '') + '">Element: ' + escapeHtml(friendlyElementName(issue.selector)) + '</span></div>';
       html += '<div class="issue-actions">';
       if (isFixed) {
         html += '<button class="btn-fix" onclick="deleteScanAllIssue(\'' + issue._key + '\')">Delete from list</button>';
@@ -3273,21 +3322,47 @@
       } else {
         sx = imgRect.width / natW; sy = imgRect.height / natH;
       }
-      const relLeft = imgRect.left - wrapRect.left;
-      const relTop = imgRect.top - wrapRect.top;
-      const x = relLeft + dx + bbox.x * sx;
-      const y = relTop + dy + bbox.y * sy;
-      const w = bbox.width * sx;
-      const h = bbox.height * sy;
-      const offImg = w <= 1 || h <= 1 ||
-        x + w < relLeft || x > relLeft + imgRect.width ||
-        y + h < relTop || y > relTop + imgRect.height;
-      if (offImg) return null;
-      return { x, y, w, h };
+      // The preview frame may scroll on the hosted build, so add its scroll
+      // offset; otherwise the box drifts away from the element.
+      const relLeft = imgRect.left - wrapRect.left + (wrap.scrollLeft || 0);
+      const relTop = imgRect.top - wrapRect.top + (wrap.scrollTop || 0);
+
+      // Keep the box inside the visible image. A stale or oversized box used to
+      // draw a huge rectangle over the whole screenshot, which hid the actual
+      // problem; clamp it instead.
+      const iw = imgRect.width, ih = imgRect.height;
+      let bx = Math.max(0, Math.min(bbox.x, natW));
+      let by = Math.max(0, Math.min(bbox.y, natH));
+      let bw = Math.max(0, Math.min(bbox.width, natW - bx));
+      let bh = Math.max(0, Math.min(bbox.height, natH - by));
+      if (bw <= 1 || bh <= 1) {
+        const px = Math.max(0, Math.min(bbox.x, natW - 14));
+        const py = Math.max(0, Math.min(bbox.y, natH - 14));
+        bx = px; by = py; bw = Math.min(14, natW - px); bh = Math.min(14, natH - py);
+      }
+
+      let x = relLeft + dx + bx * sx;
+      let y = relTop + dy + by * sy;
+      let w = bw * sx;
+      let h = bh * sy;
+
+      // A readable minimum box around tiny elements, plus a soft 4px halo.
+      const MIN = 22;
+      if (w < MIN) { x -= (MIN - w) / 2; w = MIN; }
+      if (h < MIN) { y -= (MIN - h) / 2; h = MIN; }
+      x -= 4; y -= 4; w += 8; h += 8;
+
+      // Intersect with the image bounds so nothing spills into the dark frame.
+      const cx = Math.max(relLeft, x);
+      const cy = Math.max(relTop, y);
+      const cw = Math.min(relLeft + iw, x + w) - cx;
+      const ch = Math.min(relTop + ih, y + h) - cy;
+      if (cw <= 1 || ch <= 1) return null;
+      return { x: cx, y: cy, w: cw, h: ch };
     }
 
     // Shared helper: highlight a bbox overlay on a right-panel screenshot.
-    function highlightOnPanel(wrap, pvImg, hl, bbox) {
+    function highlightOnPanel(wrap, pvImg, hl, bbox, label) {
       if (!bbox || !pvImg || pvImg.naturalWidth === 0) {
         if (hl) hl.classList.remove('show');
         return;
@@ -3299,10 +3374,21 @@
         showToast('Element is not visible in the screenshot', 'info');
         return;
       }
+      if (label) hl.setAttribute('data-label', label);
+      else hl.removeAttribute('data-label');
       hl.style.left = box.x + 'px';
       hl.style.top = box.y + 'px';
       hl.style.width = box.w + 'px';
       hl.style.height = box.h + 'px';
+      // A scrolling preview (hosted build) should follow the highlight.
+      if (wrap.scrollHeight > wrap.clientHeight + 2) {
+        if (box.y < wrap.scrollTop || box.y + box.h > wrap.scrollTop + wrap.clientHeight) {
+          wrap.scrollTop = Math.max(0, box.y - 24);
+        }
+      }
+      hl.classList.remove('show');
+      // restart the pulse animation for every new selection
+      void hl.offsetWidth;
       hl.classList.add('show');
     }
 
@@ -3322,7 +3408,12 @@
 
       if (!page || !page.screenshot) {
         hl.classList.remove('show');
-        if (issue) showToast('No screenshot available for this page', 'info');
+        if (issue) showToast('No screenshot is available for this page.', 'info');
+        return;
+      }
+      if (issue && !bbox) {
+        hl.classList.remove('show');
+        noSpotToast(issue);
         return;
       }
 
@@ -3336,12 +3427,12 @@
         // Wait for image to load before highlighting
         pvImg.onload = () => {
           pvImg.onload = null;
-          highlightOnPanel(wrap, pvImg, hl, bbox);
+          highlightOnPanel(wrap, pvImg, hl, bbox, issueLabel(issue));
         };
         return;
       }
 
-      highlightOnPanel(wrap, pvImg, hl, bbox);
+      highlightOnPanel(wrap, pvImg, hl, bbox, issueLabel(issue));
     }
 
     async function verifyScanAllFix(page, issue) {
