@@ -1114,20 +1114,20 @@ async function screenshotTrimmed(page, { fullPage = false } = {}) {
       const fullH = Math.max(metrics.scrollH, windowInnerHeightSafe(vp.height));
       const targetH = Math.max(1, Math.ceil(Math.min(metrics.contentBottom, 12000)));
       if (targetH < fullH - 120) {
-        return await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width, height: targetH } });
+        return await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width, height: targetH }, captureBeyondViewport: true });
       }
       if (!fullPage) {
         // viewport screenshot: also clip if viewport is much taller than content
         const vh = Math.max(1, Math.floor(vp.height || targetH));
         if (targetH < vh - 80) {
-          return await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width, height: targetH } });
+          return await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width, height: targetH }, captureBeyondViewport: true });
         }
       }
     }
   } catch (e) {
     // fall through to normal screenshot
   }
-  return await page.screenshot({ type: 'png', fullPage });
+  return await page.screenshot({ type: 'png', fullPage, captureBeyondViewport: true });
 }
 
 function windowInnerHeightSafe(vh) {
@@ -2242,7 +2242,11 @@ app.post('/analyze', async (req, res) => {
   try {
     const b = await getBrowser();
     if (isHosted) {
-      context = await b.createBrowserContext();
+      // Puppeteer 22+ exposes createBrowserContext; older builds (used for
+      // local checks) only have createIncognitoBrowserContext.
+      context = b.createBrowserContext
+        ? await b.createBrowserContext()
+        : await b.createIncognitoBrowserContext();
       page = await createHostedPage(context, url);
     } else {
       page = await b.newPage();
@@ -2311,7 +2315,9 @@ app.post('/analyze', async (req, res) => {
     let screenshot;
     if (isHosted) {
       await preparePageForScreenshot(page);
-      screenshot = await page.screenshot({ type: 'png', fullPage: true, captureBeyondViewport: true })
+      // Trim the empty strip a tall/full-page capture leaves below the content.
+      screenshot = await screenshotTrimmed(page, { fullPage: true })
+        .catch(() => page.screenshot({ type: 'png', fullPage: true, captureBeyondViewport: true }))
         .catch(() => page.screenshot({ type: 'png' }))
         .catch(() => null);
     } else {
@@ -3639,6 +3645,54 @@ app.post('/scan-all', async (req, res) => {
       return [...new Set(out)];
     });
 
+    // SPA route discovery — many apps (Vue/Angular/React) keep their pages in a
+    // router instead of real links, so a link crawl finds only the home page.
+    // Read the app's own route table and turn it into page URLs.
+    const discoverAppRoutes = () => page.evaluate(() => {
+      const out = [];
+      const routers = [];
+      const add = (r) => { if (r && typeof r.resolve === 'function' && !routers.includes(r)) routers.push(r); };
+      try { if (window.vueapp && window.vueapp._router) add(window.vueapp._router); } catch (e) {}
+      try {
+        const el = document.querySelector('#app') || document.body.firstElementChild;
+        const app = el && el.__vue_app__;
+        const r = app && app.config && app.config.globalProperties && app.config.globalProperties.$router;
+        add(r);
+      } catch (e) {}
+      try { if (window.$nuxt && window.$nuxt.$router) add(window.$nuxt.$router); } catch (e) {}
+      try { if (window.app && window.app.$router) add(window.app.$router); } catch (e) {}
+
+      for (const router of routers) {
+        let paths = [];
+        try {
+          if (typeof router.getRoutes === 'function') {
+            paths = router.getRoutes().map(r => r && r.path).filter(Boolean);
+          }
+        } catch (e) {}
+        if (!paths.length && router.options && Array.isArray(router.options.routes)) {
+          const walk = (list, prefix) => {
+            (list || []).forEach(r => {
+              const p = (prefix + '/' + String(r.path || '').replace(/^\/+/, '')).replace(/\/{2,}/g, '/');
+              paths.push(r.path ? p : prefix || '/');
+              walk(r.children, p);
+            });
+          };
+          walk(router.options.routes, '');
+        }
+        for (const p of paths) {
+          // Skip dynamic routes (need an id we do not have) and modals that are
+          // opened by an action rather than being a real page.
+          if (!p || p.includes(':') || p.includes('*')) continue;
+          try {
+            const resolved = router.resolve(p);
+            // Hash-mode routers return "#/route" (no origin), so make it absolute.
+            if (resolved && resolved.href) out.push(new URL(resolved.href, location.href).href);
+          } catch (e) {}
+        }
+      }
+      return [...new Set(out)];
+    }).catch(() => []);
+
     // Sitemap discovery — many apps publish every route there.
     const fetchTextInPage = async (target) => page.evaluate(async (u) => {
       try {
@@ -3729,8 +3783,20 @@ app.post('/scan-all', async (req, res) => {
     };
 
     const queue = [];
+    let appRoutesLoaded = false;
     const enqueueLinks = async () => {
       const links = await discoverLinks();
+      // Pull the SPA's own route list once; link scanning alone misses these.
+      if (!appRoutesLoaded) {
+        appRoutesLoaded = true;
+        try {
+          const routeLinks = await discoverAppRoutes();
+          if (routeLinks.length) {
+            console.log(`  [SCAN] ${routeLinks.length} app route(s) found in the router`);
+            links.push(...routeLinks);
+          }
+        } catch (e) {}
+      }
       let added = 0;
       for (const link of links) {
         const c = canonicalUrl(link);
@@ -3748,6 +3814,18 @@ app.post('/scan-all', async (req, res) => {
     if (sitemapAdded) console.log(`  [SCAN] ${sitemapAdded} page(s) discovered from sitemap/robots`);
     const clickedAdded = await probeClickableNav();
     if (clickedAdded) console.log(`  [SCAN] ${clickedAdded} page(s) discovered from clickable SPA navigation`);
+
+    // Router tables often contain every modal/print/test route too. Scan real
+    // pages first so the first result is useful even when maxPages is small.
+    const routeScore = (u) => {
+      let s = 0;
+      const hashPath = (() => { try { return (new URL(u).hash || '').replace(/^#\/?/, ''); } catch (e) { return ''; } })();
+      if (/modal|print|old|test|playground|play-ground|qrcode|scan|verify|forgot|reset|signup|login|success|unauthorized|error|wizard|add-|edit-/i.test(hashPath)) s += 100;
+      const depth = hashPath.split('/').filter(Boolean).length;
+      s += depth * 10 + hashPath.length / 100;
+      return s;
+    };
+    queue.sort((a, b) => routeScore(a) - routeScore(b));
     console.log(`  [SCAN] Found ${queue.length} internal pages to crawl (max ${maxPages})...`);
 
     while (queue.length > 0 && pageResults.length < maxPages) {

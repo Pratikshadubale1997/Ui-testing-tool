@@ -85,7 +85,9 @@ async function launchHostedBrowser(puppeteer) {
   if (executablePath) {
     return puppeteer.launch({
       executablePath,
-      headless: true,
+      // New headless: the old headless build cannot create browser contexts,
+      // which the hosted analyse route needs to keep scans isolated.
+      headless: 'new',
       args: ['--no-sandbox', '--disable-dev-shm-usage'],
     });
   }
