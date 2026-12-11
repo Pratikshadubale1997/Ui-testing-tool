@@ -553,7 +553,10 @@
       <div class="panel">
         <div class="panel-header">
           <span>Dashboard</span>
-          <span style="font-size:12px;font-weight:400;color:var(--text-secondary);" id="urlDisplay"></span>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span style="font-size:12px;font-weight:400;color:var(--text-secondary);" id="urlDisplay"></span>
+            <button id="simpleReportBtn" class="act" style="padding:6px 12px;font-size:12px;display:none;" onclick="generateSimpleReport()">Simple Report</button>
+          </div>
         </div>
         <div class="panel-body" id="dashboard">
           <div class="empty-state" id="emptyState">
@@ -839,10 +842,28 @@
     </div>
   </div>
 
+  <!-- Simple English report: shows the same issues as the cards, in simple words. -->
+  <div id="simpleReportBox" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,0.45);z-index:200;padding:24px;" onclick="if (event.target === this) hideSimpleReport()">
+    <div style="max-width:900px;margin:30px auto 0;background:#fff;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.25);display:flex;flex-direction:column;max-height:82vh;overflow:hidden;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid var(--border);background:#f8fafc;">
+        <div>
+          <div style="font-weight:700;color:var(--text-primary);">Simple English Report</div>
+          <div id="simpleReportMeta" style="font-size:12px;color:var(--text-secondary);margin-top:2px;">Made from the actual scan result and screenshot.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="downloadReportBtn" class="act" style="padding:6px 10px;font-size:12px;display:none;" onclick="downloadSimpleReport()">Download .md</button>
+          <button class="act" style="padding:6px 10px;font-size:12px;background:#fff;" onclick="hideSimpleReport()">Close</button>
+        </div>
+      </div>
+      <div id="simpleReportStatus" style="display:none;padding:12px 16px;font-size:13px;color:var(--text-secondary);"></div>
+      <pre id="simpleReportText" style="margin:0;padding:16px;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:13px;line-height:1.65;color:var(--text-primary);overflow:auto;flex:1;min-height:0;"></pre>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
   <script>
-    const state = { url: '', issues: [], fixes: new Map(), fixedIssues: new Set(), warnedIssues: new Set(), failedFixes: new Set(), currentFilter: 'all', resolvedCount: 0 };
+    const state = { url: '', title: '', screenshot: '', report: '', issues: [], fixes: new Map(), fixedIssues: new Set(), warnedIssues: new Set(), failedFixes: new Set(), currentFilter: 'all', resolvedCount: 0 };
 
     // Persisted ignored issues: { [url]: [issueName, ...] }.
     // Stored on the server (<project>/dismissed-issues.json) so ignored/resolved
@@ -1088,6 +1109,94 @@
     }
 
     // ΓöÇΓöÇΓöÇ API CALLS ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+    // ─── SIMPLE ENGLISH REPORT ─────────────────────────────────────────────
+    function hideSimpleReport() {
+      const box = $('simpleReportBox');
+      const text = $('simpleReportText');
+      const status = $('simpleReportStatus');
+      const dl = $('downloadReportBtn');
+      if (box) box.style.display = 'none';
+      if (text) text.textContent = '';
+      if (status) { status.style.display = 'none'; status.textContent = ''; }
+      if (dl) dl.style.display = 'none';
+    }
+
+    // Build a report straight from the scan, in simple words. This is what the
+    // report shows even when ChatGPT is not configured, so every issue that was
+    // found always appears in the report.
+    function buildLocalSimpleReport() {
+      const lines = [];
+      const host = (() => { try { return new URL(state.url).hostname; } catch (e) { return state.url; } })();
+      lines.push('# Simple UI/UX Test Report');
+      lines.push('');
+      lines.push('## What was tested');
+      lines.push('- Website: ' + host);
+      if (state.title) lines.push('- Page title: ' + state.title);
+      lines.push('- Full address: ' + state.url);
+      lines.push('- Issues found: ' + state.issues.length);
+      lines.push('');
+      lines.push('## Problems found (simple language)');
+      if (!state.issues.length) {
+        lines.push('No problems were found on this page. The page looks good.');
+      } else {
+        state.issues.forEach((issue, index) => {
+          const short = (() => { try { return shortIssue(issue, state.url); } catch (e) { return null; } })();
+          const title = (short && short.title) || issue.name || 'Issue';
+          const where = issue.global ? 'the whole page' : friendlyElementName(issue.selector);
+          const what = (short && short.detail) || issue.detail || '';
+          const fix = (short && short.fix) || issue.recommendation || '';
+          lines.push((index + 1) + '. **' + title + '** (' + (issue.severity || 'unknown') + ')');
+          lines.push('   - Where: ' + where + (issue.global ? '' : ' on this page'));
+          if (what) lines.push('   - What is wrong: ' + what);
+          if (fix) lines.push('   - How to fix: ' + fix);
+          lines.push('');
+        });
+      }
+      lines.push('## Priority summary');
+      const high = state.issues.filter(i => i.severity === 'high').length;
+      const medium = state.issues.filter(i => i.severity === 'medium').length;
+      const low = state.issues.filter(i => !i.severity || i.severity === 'low').length;
+      lines.push('- High: ' + high);
+      lines.push('- Medium: ' + medium);
+      lines.push('- Low: ' + low);
+      lines.push('');
+      lines.push('_Report made from the actual scan result and screenshot._');
+      return lines.join('\n');
+    }
+
+    async function generateSimpleReport() {
+      const box = $('simpleReportBox');
+      const text = $('simpleReportText');
+      const status = $('simpleReportStatus');
+      const dl = $('downloadReportBtn');
+      const btn = $('simpleReportBtn');
+      if (!state.url) { showToast('Scan a page first, then generate the report.', 'info'); return; }
+
+      // Show the issues exactly as they are on the cards, only in simple words.
+      // Nothing is re-written or renamed, so the report always matches the scan.
+      state.report = buildLocalSimpleReport();
+      box.style.display = 'block';
+      text.textContent = state.report;
+      dl.style.display = 'inline-block';
+      status.style.display = 'none';
+      $('simpleReportMeta').textContent = 'Same issues as the scan • ' + state.issues.length + ' issue(s)';
+      showToast('Report is ready.', 'success');
+      box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
+    function downloadSimpleReport() {
+      if (!state.report) return;
+      const blob = new Blob([state.report], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      let name = 'ui-ux-report';
+      try { name = (new URL(state.url).hostname || 'ui-ux') + '-ui-ux-report'; } catch (e) {}
+      a.download = name + '.md';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    }
+
     async function analyzeUrl(url) {
       const username = document.getElementById('scanUser').value.trim();
       const password = document.getElementById('scanPass').value.trim();
@@ -1134,6 +1243,10 @@
       analyzeBtn.disabled = true;
       analyzeBtn.textContent = 'Analyzing...';
       state.issues = []; state.fixes.clear(); state.fixedIssues.clear(); state.warnedIssues.clear(); state.failedFixes.clear(); state.resolvedCount = 0; state.url = '';
+      state.title = ''; state.screenshot = ''; state.report = '';
+      hideSimpleReport();
+      const reportBtn = $('simpleReportBtn');
+      if (reportBtn) reportBtn.style.display = 'none';
 
       // Clear old screenshot and preview
       pvImg.src = '';
@@ -1178,12 +1291,16 @@
         }
 
         state.url = result.url;
+        state.title = result.title || '';
+        state.screenshot = result.screenshot || '';
         let filteredCount = 0;
         state.issues = (result.issues || []).filter(i => {
           if (isIssueDismissed(result.url, i)) { filteredCount++; return false; }
           return true;
         });
         urlDisplay.textContent = result.url;
+        const simpleReportBtnEl = $('simpleReportBtn');
+        if (simpleReportBtnEl) simpleReportBtnEl.style.display = 'inline-block';
 
         // Show screenshot in preview
         if (result.screenshot) {
@@ -3278,8 +3395,10 @@
       } else {
         sx = imgRect.width / natW; sy = imgRect.height / natH;
       }
-      const relLeft = imgRect.left - wrapRect.left;
-      const relTop = imgRect.top - wrapRect.top;
+      // The preview frame may scroll on the hosted build, so add its scroll
+      // offset; otherwise the box drifts away from the element.
+      const relLeft = imgRect.left - wrapRect.left + (wrap.scrollLeft || 0);
+      const relTop = imgRect.top - wrapRect.top + (wrap.scrollTop || 0);
 
       // Keep the box inside the visible image. A stale or oversized box used to
       // draw a huge rectangle over the whole screenshot, which hid the actual
@@ -3334,6 +3453,12 @@
       hl.style.top = box.y + 'px';
       hl.style.width = box.w + 'px';
       hl.style.height = box.h + 'px';
+      // A scrolling preview (hosted build) should follow the highlight.
+      if (wrap.scrollHeight > wrap.clientHeight + 2) {
+        if (box.y < wrap.scrollTop || box.y + box.h > wrap.scrollTop + wrap.clientHeight) {
+          wrap.scrollTop = Math.max(0, box.y - 24);
+        }
+      }
       hl.classList.remove('show');
       // restart the pulse animation for every new selection
       void hl.offsetWidth;
