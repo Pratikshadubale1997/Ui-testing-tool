@@ -3488,7 +3488,16 @@ function enrichCrossPageIssue(issue) {
   return enriched;
 }
 
+// Progress of a running "Scan All Pages" crawl, so the UI can show which page
+// it is on instead of looking frozen for several minutes.
+let scanAllProgress = null;
+
 // ─── SCAN ALL PAGES OF ONE APPLICATION ─────────────────────────────────────
+// Live progress for the page crawl (the UI polls this while /scan-all runs).
+app.get('/scan-all/progress', (req, res) => {
+  res.json(scanAllProgress || { active: false });
+});
+
 app.post('/scan-all', async (req, res) => {
   const { url, username, password, maxPages = 50 } = req.body;
   if (!url) return res.status(400).json({ error: 'URL is required' });
@@ -3502,6 +3511,7 @@ app.post('/scan-all', async (req, res) => {
   }
 
   const credentials = (username && password) ? { username, password } : null;
+  scanAllProgress = { active: true, phase: 'starting', current: 0, total: maxPages, pages: 0, url };
 
   let browser;
   try {
@@ -3826,10 +3836,15 @@ app.post('/scan-all', async (req, res) => {
       return s;
     };
     queue.sort((a, b) => routeScore(a) - routeScore(b));
+    scanAllProgress.phase = 'crawling';
+    scanAllProgress.total = Math.min(maxPages, queue.length + pageResults.length);
     console.log(`  [SCAN] Found ${queue.length} internal pages to crawl (max ${maxPages})...`);
 
     while (queue.length > 0 && pageResults.length < maxPages) {
       const target = queue.shift();
+      scanAllProgress.current = pageResults.length + 1;
+      scanAllProgress.pages = pageResults.length;
+      scanAllProgress.url = target;
       console.log(`  [SCAN] (${pageResults.length + 1}/${maxPages}) Visiting ${target}`);
       try {
         await navigateToPage(page, target, 30000, credentials);
@@ -3994,6 +4009,11 @@ app.post('/scan-all', async (req, res) => {
   } catch (err) {
     console.error(`  [SCAN] Fatal error: ${err.message}`);
     res.status(500).json({ error: err.message });
+  } finally {
+    if (scanAllProgress) {
+      scanAllProgress.active = false;
+      scanAllProgress.phase = 'done';
+    }
   }
 });
 
