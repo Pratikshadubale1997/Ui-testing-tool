@@ -3067,8 +3067,25 @@
       const body = { url, maxPages: 50 };
       if (username && password) { body.username = username; body.password = password; }
 
+      // Poll the server so a long crawl shows which page it is on instead of
+      // looking stuck at 30%.
+      let progTimer = null;
       try {
         setScanAllProgress(30);
+        progTimer = setInterval(async () => {
+          try {
+            const p = await fetch('/scan-all/progress?' + Date.now()).then(r => r.json());
+            if (!p || !p.active) return;
+            const total = p.total || 50;
+            const cur = Math.min(p.current || 0, total);
+            if (p.phase === 'crawling' || p.phase === 'scanning') {
+              setScanAllStatus('Scanning page ' + Math.max(1, cur) + ' of ' + total, 'analyzing');
+              setScanAllProgress(Math.max(30, Math.min(88, 30 + Math.round((cur / total) * 58))));
+            } else {
+              setScanAllStatus('Finding pages on the site', 'analyzing');
+            }
+          } catch (e) {}
+        }, 2000);
         const resp = await fetch('/scan-all?' + Date.now(), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3094,6 +3111,7 @@
         setScanAllStatus('Error', 'error');
         showToast(err.message, 'error');
       } finally {
+        if (progTimer) clearInterval(progTimer);
         scanAllBtn.disabled = false;
         scanAllBtn.textContent = 'Scan All Pages';
         setScanAllProgress(0);
